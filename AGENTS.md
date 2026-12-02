@@ -2,15 +2,20 @@
 
 A Python 3 Tkinter desktop app plus CLI for hiding data: LSB steganography in images (key-derived pixel permutation, optional AES-256-GCM encryption with PBKDF2-SHA256 at 200k iterations), and embedding payloads in MP3/MP4 files.
 
-## Current state (2026-10-20) — read before changing anything
+## Current state (2026-12-02) — read before changing anything
 
-The default branch is **`gui`**, and it is broken:
+The default branch is **`gui`**, and the completion plan in
+[`docs/superpowers/plans/2026-10-24-steganography-tool-completion.md`](docs/superpowers/plans/2026-10-24-steganography-tool-completion.md)
+is implemented (all tasks checked):
 
-- `gui.py` runs `python3 1_Implementation/app.py ...` from the parent directory. That folder no longer exists, so **every GUI action fails**. `test.py` uses the same path, so it reports 0/10.
-- With the path fixed, the CLI passes the image and MP3 cases (6/10); the four MP4 decode cases fail with "Could not read MP4 metadata".
-- MP3/MP4 "embedding" stores the payload in ID3/MP4 metadata tags. That is hiding data in a container, not steganography; anyone listing the tags sees it. Say so in the UI and README.
+- The modular `stego/` package (`core`, `image`, `audio`, `video`, `pdf`, `utils`, `detect`) and the `gui/` package are merged; `gui.py`, `test.py`, `pyvenv.cfg`, and `stego.py` are gone. The GUI calls the library directly or uses `sys.executable` with a path relative to `__file__`.
+- Image and video-frame modes write lossless output only (PNG / FFV1 MKV), enforce exact envelope capacity including header, salt, nonce, and GCM-tag overhead, and reject lossy suffixes. New encrypted payloads use a versioned header authenticated as AES-GCM AAD; version 1 payloads still decode.
+- MP3/MP4/audio/video/PDF embedding is labelled **visible metadata storage**, is size-bounded by `MAX_METADATA_STEGO_BYTES` (1,000,000 bytes), and is described as non-steganographic in the UI and README. GIF-frame modes are removed.
+- The GUI has a live capacity meter, Tcl drag-and-drop path normalization, a heuristic LSB pair chi-square self-check, and a single cross-platform CI matrix with Xvfb GUI runs and published-release-only Windows/macOS assets.
 
-The branch **`uiuximprov`** (13 commits ahead of `gui`, no PR yet) already fixes most of this: it splits the code into a `stego/` package (`core`, `image`, `audio`, `video`, `pdf`, `utils`), adds a `gui/` package, GIF/PDF/video-frame modes, a pytest suite (17 passed, 2 skipped when run on 2026-10-20) and GitHub Actions on Linux/macOS/Windows with Python 3.14. It also commits a stray `pyvenv.cfg` and still carries the old `app.py`/`test.py`. **First task: review and merge `uiuximprov` into `gui` (deleting `pyvenv.cfg`), then make the old files go away.** The `cli` branch is 4 commits behind `gui` and can be deleted.
+Local verification (2026-12-02): `pytest -q` → **394 passed**; the single GUI
+failure on the Windows dev box is the host Python's missing Tcl
+(`init.tcl`), not a code failure. CI runs the GUI tests under Xvfb.
 
 ## Commands (on `gui`)
 
