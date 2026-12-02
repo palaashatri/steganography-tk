@@ -41,7 +41,7 @@ jobs:
         run: python -m PyInstaller --noconfirm --clean --onefile --paths . --collect-all imageio_ffmpeg --name stego-cli app.py
 
       - name: Build GUI executable
-        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --paths . --collect-all imageio_ffmpeg --collect-all tkinterdnd2 --name stego-gui gui/main.py
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --icon assets/brand/icon.ico --add-data "assets/brand;assets/brand" --paths . --collect-all imageio_ffmpeg --collect-all tkinterdnd2 --name stego-gui gui/main.py
 
       - name: Package Windows download
         shell: pwsh
@@ -92,7 +92,7 @@ jobs:
         run: python -m PyInstaller --noconfirm --clean --onefile --paths . --collect-all imageio_ffmpeg --name stego-cli app.py
 
       - name: Build GUI executable
-        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --paths . --collect-all imageio_ffmpeg --collect-all tkinterdnd2 --name stego-gui gui/main.py
+        run: python -m PyInstaller --noconfirm --clean --onefile --windowed --icon assets/brand/icon.icns --add-data "assets/brand:assets/brand" --paths . --collect-all imageio_ffmpeg --collect-all tkinterdnd2 --name stego-gui gui/main.py
 
       - name: Package macOS download
         run: |
