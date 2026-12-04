@@ -2,28 +2,51 @@
 
 A Python 3 Tkinter desktop app plus CLI for hiding data: LSB steganography in images (key-derived pixel permutation, optional AES-256-GCM encryption with PBKDF2-SHA256 at 200k iterations), and embedding payloads in MP3/MP4 files.
 
-## Current state (2026-10-20) — read before changing anything
+## Current state (verified 2026-12-04) — read before changing anything
 
-The default branch is **`gui`**, and it is broken:
+The default branch is **`gui`**, and the completion plan in
+[`docs/superpowers/plans/2026-10-24-steganography-tool-completion.md`](docs/superpowers/plans/2026-10-24-steganography-tool-completion.md)
+is implemented (all tasks checked):
 
-- `gui.py` runs `python3 1_Implementation/app.py ...` from the parent directory. That folder no longer exists, so **every GUI action fails**. `test.py` uses the same path, so it reports 0/10.
-- With the path fixed, the CLI passes the image and MP3 cases (6/10); the four MP4 decode cases fail with "Could not read MP4 metadata".
-- MP3/MP4 "embedding" stores the payload in ID3/MP4 metadata tags. That is hiding data in a container, not steganography; anyone listing the tags sees it. Say so in the UI and README.
+- The modular `stego/` package (`core`, `image`, `audio`, `video`, `pdf`, `utils`, `detect`) and the `gui/` package are merged; `gui.py`, `test.py`, `pyvenv.cfg`, and `stego.py` are gone. The GUI calls the library directly or uses `sys.executable` with a path relative to `__file__`.
+- Image and video-frame modes write lossless output only (PNG / FFV1 MKV), enforce exact envelope capacity including header, salt, nonce, and GCM-tag overhead, and reject lossy suffixes. New encrypted payloads use a versioned header authenticated as AES-GCM AAD; version 1 payloads still decode.
+- MP3/MP4/audio/video/PDF embedding is labelled **visible metadata storage**, is size-bounded by `MAX_METADATA_STEGO_BYTES` (1,000,000 bytes), and is described as non-steganographic in the UI and README. GIF-frame modes are removed.
+- The GUI has a live capacity meter, Tcl drag-and-drop path normalization, a heuristic LSB pair chi-square self-check, and a single cross-platform CI matrix with Xvfb GUI runs and published-release-only Windows/macOS assets.
 
-The branch **`uiuximprov`** (13 commits ahead of `gui`, no PR yet) already fixes most of this: it splits the code into a `stego/` package (`core`, `image`, `audio`, `video`, `pdf`, `utils`), adds a `gui/` package, GIF/PDF/video-frame modes, a pytest suite (17 passed, 2 skipped when run on 2026-10-20) and GitHub Actions on Linux/macOS/Windows with Python 3.14. It also commits a stray `pyvenv.cfg` and still carries the old `app.py`/`test.py`. **First task: review and merge `uiuximprov` into `gui` (deleting `pyvenv.cfg`), then make the old files go away.** The `cli` branch is 4 commits behind `gui` and can be deleted.
+Verification (the full suite is 310 non-GUI + 85 GUI tests = 395):
+
+- CI on PR #9 head `9cf1a4a1` (2026-12-02, Python 3.14): **395 passed, 0 failed,
+  0 skipped** on each of ubuntu-latest (GUI under Xvfb), macos-latest,
+  windows-latest and the Docker test target.
+- Docker test target, re-run 2026-12-04 (`docker build --target test -t stego-test .`
+  then `docker run --rm stego-test`): **395 passed, 15 warnings**.
+- Non-GUI subset `pytest -q --ignore=tests/test_gui.py`, re-run 2026-12-04:
+  **310 passed** in the Docker test image with no display, and **310 passed** on
+  macOS with Python 3.13.
+- The GUI suite could not run on the author's Windows dev box (2026-12-02): its
+  host Python is missing Tcl (`init.tcl`). Only the non-GUI subset ran there, so
+  GUI behaviour is verified by CI and the Docker target, not on that host.
 
 ## Commands (on `gui`)
 
 ```bash
-python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt   # Pillow, cryptography, mutagen
+python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt
 python3 app.py encode --image cover.png --out stego.png --message "hi" [--password pw]
 python3 app.py decode --image stego.png --out secret.txt [--password pw]
-python3 app.py mp3-encode|mp3-decode|mp4-encode|mp4-decode ...   # see python3 app.py -h
-python3 gui.py            # broken until the path above is fixed
-./run.sh                  # creates .venv and runs an encode demo
+python3 app.py -h          # audio-/video-/pdf-encode|decode store visible metadata; also video-frame-*, qr, ...
+python3 gui/main.py        # desktop GUI
+./run.sh                   # creates .venv, installs requirements, runs an encode/decode demo (or passes args to app.py)
 ```
 
-On `uiuximprov`: `pip install -r requirements.txt pytest && pytest -q` (GUI tests need a display; CI uses `xvfb-run` on Linux, and ffmpeg for audio/video).
+Tests (GUI tests need a display; CI uses `xvfb-run` on Linux, and audio/video
+tests use the ffmpeg bundled by `imageio-ffmpeg`):
+
+```bash
+pip install pytest pytest-cov
+pytest -q                                   # full suite
+pytest -q --ignore=tests/test_gui.py        # non-GUI subset, needs no display
+docker build --target test -t stego-test . && docker run --rm stego-test   # full suite under Xvfb
+```
 
 ## Rules
 
@@ -35,4 +58,4 @@ On `uiuximprov`: `pip install -r requirements.txt pytest && pytest -q` (GUI test
 
 ## Git workflow
 
-Never push to `gui`/`main` directly; branch and open a PR with the test results. Consider renaming the default branch to `main` once `uiuximprov` is merged.
+Never push to `gui` directly; branch and open a PR with the test results. `gui` is the default branch and there is no `main`; renaming it to `main` was suggested when `uiuximprov` was merged but has not been done.
