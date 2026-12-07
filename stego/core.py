@@ -160,10 +160,9 @@ def bits_to_bytes(bits: Sequence[int]) -> bytes:
 
 
 def flatten_channels(image: Image.Image) -> List[int]:
-    channels: List[int] = []
-    for r, g, b in image.getdata():
-        channels.extend((r, g, b))
-    return channels
+    if image.mode != "RGB":
+        raise ValueError(f"Expected an RGB image, got {image.mode}")
+    return list(image.tobytes())
 
 
 def rebuild_image(channels: Sequence[int], size: tuple[int, int]) -> Image.Image:

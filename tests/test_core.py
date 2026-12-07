@@ -399,6 +399,17 @@ class TestBitOperations:
         assert result_img is not None
         assert result_img.size == img.size
 
+    def test_flatten_channels_matches_rgb_pixel_order(self):
+        """flatten_channels returns R,G,B per pixel and rejects non-RGB input."""
+        from PIL import Image
+
+        img = Image.new("RGB", (2, 1))
+        img.putdata([(1, 2, 3), (4, 5, 6)])
+        assert core.flatten_channels(img) == [1, 2, 3, 4, 5, 6]
+
+        with pytest.raises(ValueError, match="Expected an RGB image"):
+            core.flatten_channels(Image.new("RGBA", (1, 1)))
+
     def test_prng_deterministic(self):
         """Test that PRNG is deterministic with same key."""
         key = "test_key"
