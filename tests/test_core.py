@@ -139,7 +139,8 @@ def test_version_three_payload_uses_authenticated_header():
     )
 
     header = core.parse_header(envelope[: 12 + envelope[6] + envelope[7]])
-    assert header.version == core.STREAMING_PRNG_VERSION
+    assert header.version == core.ENCRYPTED_STREAMING_VERSION
+    assert header.layout == core.STREAMING_PRNG_VERSION
     assert parsed_flags == core.FLAG_PRNG | core.FLAG_ENCRYPTED
     assert plaintext == b"version three"
     assert metadata is None
@@ -174,7 +175,7 @@ class TestStegoHeader:
         assert len(header.salt) == 8
         assert len(header.nonce) == 12
 
-    def test_new_headers_use_version_two_and_aad_is_full_serialized_header(self):
+    def test_new_encrypted_headers_use_version_five_and_aad_is_full_serialized_header(self):
         stego_data, _, _, _ = build_stego_payload(
             b"authenticated",
             flags=0,
@@ -192,7 +193,8 @@ class TestStegoHeader:
         )
 
         assert VERSION == 2
-        assert header.version == 2
+        assert header.version == 5
+        assert header.layout == VERSION
         assert build_aad(header) == stego_data[:40]
 
     @pytest.mark.parametrize(

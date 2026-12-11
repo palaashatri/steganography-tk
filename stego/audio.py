@@ -26,6 +26,7 @@ from .core import (
     MP4_CONTAINER_EXTS,
     TAGGED_AUDIO_EXTS,
     StegoHeader,
+    build_metadata,
     build_stego_payload,
     decode_stego_base64,
     ensure_metadata_capacity,
@@ -78,6 +79,17 @@ def _image_bytes(path: str, max_bytes: int = MAX_METADATA_STEGO_BYTES) -> bytes:
     except OSError as exc:
         raise ValueError(f"Could not open image '{path}': {exc}") from exc
     return payload
+
+
+def _stored_name(store_filename: bool, *paths: str | None) -> str | None:
+    """Name of whichever payload file was supplied, unless the caller opted out."""
+    source = next((path for path in paths if path is not None), None)
+    return Path(source).name if store_filename and source is not None else None
+
+
+def _record(sink: dict | None, metadata: dict | None) -> None:
+    if sink is not None and metadata:
+        sink.update(metadata)
 
 
 def _write_audio_atomically(
@@ -190,21 +202,21 @@ def embed_data_in_mp3(
     compress: bool = False,
     comment: str | None = None,
     expires: str | None = None,
+    store_filename: bool = True,
 ) -> None:
     """Store a versioned envelope in an MP3 ID3 APIC frame."""
     ensure_output_differs_from_payloads(output_path, in_file, image_path)
     load_mp3(mp3_path)
-    metadata = (
-        {"comment": comment or "", "expires": expires or ""}
-        if comment or expires
-        else None
-    )
+    filename = _stored_name(store_filename, in_file, image_path)
+    metadata = build_metadata(comment, expires, filename)
     max_bytes = max_input_payload_bytes(compress=compress, metadata=metadata)
     plaintext, flags = _payload_for_mp3(
         message, in_file, image_path, max_bytes=max_bytes
     )
     stego_data, flags, _salt, _nonce = build_stego_payload(
-        plaintext, flags, password, compress, comment, expires
+        plaintext, flags, password, compress, comment, expires,
+        filename=filename,
+        size_limit=MAX_METADATA_STEGO_BYTES,
     )
     ensure_metadata_capacity(stego_data)
 
@@ -226,7 +238,10 @@ def embed_data_in_mp3(
 
 
 def extract_data_from_mp3(
-    mp3_path: str, output_path: str, password: str | None = None
+    mp3_path: str,
+    output_path: str,
+    password: str | None = None,
+    metadata_sink: dict | None = None,
 ) -> None:
     """Extract an envelope from an MP3 ID3 APIC frame."""
     ensure_output_differs_from_input(mp3_path, output_path, "MP3")
@@ -247,7 +262,8 @@ def extract_data_from_mp3(
         raise ValueError("No embedded data found in MP3 metadata")
     stego_data = frame.data
     ensure_metadata_capacity(stego_data)
-    flags, plaintext, _metadata = parse_stego_payload(stego_data, password)
+    flags, plaintext, metadata = parse_stego_payload(stego_data, password)
+    _record(metadata_sink, metadata)
     _write_extracted_payload(stego_data, flags, plaintext, output_path)
 
 
@@ -262,21 +278,21 @@ def embed_data_in_mp4(
     compress: bool = False,
     comment: str | None = None,
     expires: str | None = None,
+    store_filename: bool = True,
 ) -> None:
     """Store a versioned envelope in an MP4/M4A custom metadata atom."""
     ensure_output_differs_from_payloads(output_path, in_file, image_path, mp3_path)
     load_mp4(mp4_path)
-    metadata = (
-        {"comment": comment or "", "expires": expires or ""}
-        if comment or expires
-        else None
-    )
+    filename = _stored_name(store_filename, in_file, image_path, mp3_path)
+    metadata = build_metadata(comment, expires, filename)
     max_bytes = max_input_payload_bytes(compress=compress, metadata=metadata)
     plaintext, flags = _payload_for_mp4(
         message, in_file, image_path, mp3_path, max_bytes=max_bytes
     )
     stego_data, _flags, _salt, _nonce = build_stego_payload(
-        plaintext, flags, password, compress, comment, expires
+        plaintext, flags, password, compress, comment, expires,
+        filename=filename,
+        size_limit=MAX_METADATA_STEGO_BYTES,
     )
     ensure_metadata_capacity(stego_data)
 
@@ -290,7 +306,10 @@ def embed_data_in_mp4(
 
 
 def extract_data_from_mp4(
-    mp4_path: str, output_path: str, password: str | None = None
+    mp4_path: str,
+    output_path: str,
+    password: str | None = None,
+    metadata_sink: dict | None = None,
 ) -> None:
     """Extract an envelope from an MP4/M4A metadata atom."""
     ensure_output_differs_from_input(mp4_path, output_path, "Audio")
@@ -302,7 +321,8 @@ def extract_data_from_mp4(
     if "©stg" not in tags or not tags["©stg"]:
         raise ValueError("No embedded data found in MP4 metadata")
     stego_data = decode_stego_base64(tags["©stg"][0])
-    flags, plaintext, _metadata = parse_stego_payload(stego_data, password)
+    flags, plaintext, metadata = parse_stego_payload(stego_data, password)
+    _record(metadata_sink, metadata)
     _write_extracted_payload(stego_data, flags, plaintext, output_path)
 
 
@@ -391,6 +411,7 @@ def embed_data_in_audio(
     compress: bool = False,
     comment: str | None = None,
     expires: str | None = None,
+    store_filename: bool = True,
 ) -> None:
     """Store file data in visible audio metadata supported by this container."""
     input_suffix = Path(audio_path).suffix.casefold()
@@ -418,6 +439,7 @@ def embed_data_in_audio(
             compress=compress,
             comment=comment,
             expires=expires,
+            store_filename=store_filename,
         )
         return
     if backend == "mp4":
@@ -431,6 +453,7 @@ def embed_data_in_audio(
             compress=compress,
             comment=comment,
             expires=expires,
+            store_filename=store_filename,
         )
         return
     if image_path is not None:
@@ -439,15 +462,14 @@ def embed_data_in_audio(
         )
 
     ensure_output_differs_from_payloads(output_path, in_file)
-    metadata = (
-        {"comment": comment or "", "expires": expires or ""}
-        if comment or expires
-        else None
-    )
+    filename = _stored_name(store_filename, in_file)
+    metadata = build_metadata(comment, expires, filename)
     max_bytes = max_input_payload_bytes(compress=compress, metadata=metadata)
     payload = read_payload(message, in_file, max_bytes=max_bytes)
     stego_data, _flags, _salt, _nonce = build_stego_payload(
-        payload, FLAG_PAYLOAD_TEXT, password, compress, comment, expires
+        payload, FLAG_PAYLOAD_TEXT, password, compress, comment, expires,
+        filename=filename,
+        size_limit=MAX_METADATA_STEGO_BYTES,
     )
     ensure_metadata_capacity(stego_data)
     stego_b64 = base64.b64encode(stego_data).decode("ascii")
@@ -462,20 +484,28 @@ def embed_data_in_audio(
 
 
 def extract_data_from_audio(
-    audio_path: str, output_path: str, password: str | None = None
+    audio_path: str,
+    output_path: str,
+    password: str | None = None,
+    metadata_sink: dict | None = None,
 ) -> None:
     """Extract file data from visible metadata in supported audio formats."""
     backend = _audio_metadata_backend(audio_path)
     if backend == "mp3":
-        extract_data_from_mp3(audio_path, output_path, password=password)
+        extract_data_from_mp3(
+            audio_path, output_path, password=password, metadata_sink=metadata_sink
+        )
         return
     if backend == "mp4":
-        extract_data_from_mp4(audio_path, output_path, password=password)
+        extract_data_from_mp4(
+            audio_path, output_path, password=password, metadata_sink=metadata_sink
+        )
         return
     if backend is None:
         raise ValueError("Unsupported audio format for visible metadata extraction")
 
     ensure_output_differs_from_input(audio_path, output_path, "Audio")
     stego_data = decode_stego_base64(_read_tagged_audio(audio_path))
-    flags, plaintext, _metadata = parse_stego_payload(stego_data, password)
+    flags, plaintext, metadata = parse_stego_payload(stego_data, password)
+    _record(metadata_sink, metadata)
     _write_extracted_payload(stego_data, flags, plaintext, output_path)

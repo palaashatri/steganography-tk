@@ -6,12 +6,15 @@ import base64
 import logging
 import os
 import tempfile
+from pathlib import Path
 
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DictionaryObject
 
 from .core import (
     FLAG_PAYLOAD_TEXT,
+    MAX_METADATA_STEGO_BYTES,
+    build_metadata,
     build_stego_payload,
     decode_stego_base64,
     ensure_metadata_capacity,
@@ -71,20 +74,19 @@ def embed_data_in_pdf(
     compress: bool = False,
     comment: str | None = None,
     expires: str | None = None,
+    store_filename: bool = True,
 ) -> None:
     """Store data in visible PDF metadata while retaining catalog structures."""
     ensure_output_differs_from_input(pdf_path, output_path, "PDF")
     ensure_output_differs_from_payloads(output_path, in_file)
-    metadata = (
-        {"comment": comment or "", "expires": expires or ""}
-        if comment or expires
-        else None
-    )
+    filename = Path(in_file).name if in_file and store_filename else None
+    metadata = build_metadata(comment, expires, filename)
     max_bytes = max_input_payload_bytes(compress=compress, metadata=metadata)
     payload = read_payload(message, in_file, max_bytes=max_bytes)
     flags = FLAG_PAYLOAD_TEXT
     stego_data, flags, _salt, _nonce = build_stego_payload(
-        payload, flags, password, compress, comment, expires
+        payload, flags, password, compress, comment, expires, filename=filename,
+        size_limit=MAX_METADATA_STEGO_BYTES,
     )
     ensure_metadata_capacity(stego_data)
 
@@ -133,6 +135,7 @@ def extract_data_from_pdf(
     pdf_path: str,
     output_path: str | None = None,
     password: str | None = None,
+    metadata_sink: dict | None = None,
 ) -> bytes:
     """Extract a payload from visible PDF document metadata."""
     if output_path:
@@ -143,7 +146,9 @@ def extract_data_from_pdf(
     if not stego_b64:
         raise ValueError("No embedded data found in PDF")
     stego_data = decode_stego_base64(str(stego_b64))
-    _flags, plaintext, _meta = parse_stego_payload(stego_data, password)
+    _flags, plaintext, metadata = parse_stego_payload(stego_data, password)
+    if metadata_sink is not None and metadata:
+        metadata_sink.update(metadata)
     if output_path:
         with open(output_path, "wb") as f:
             f.write(plaintext)

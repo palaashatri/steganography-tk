@@ -8,24 +8,20 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Sequence, TextIO
 
+from mutagen import MutagenError
+from pypdf.errors import PyPdfError
+
 # Import all steganography operations from stego package
 from stego import (
     # Core operations
-    FLAG_LSB_MATCH,
-    FLAG_PRNG,
-    STREAMING_PRNG_VERSION,
-    VERSION,
     load_image,
     read_payload,
-    build_stego_payload,
-    parse_stego_payload,
     # Image operations
-    embed_stego_data_in_image,
-    extract_stego_data_from_image,
     embed_data_in_video_frame,
     extract_data_from_video_frame,
     # Audio operations
@@ -44,7 +40,15 @@ from stego import (
     ensure_output_differs_from_input,
     ensure_output_differs_from_payloads,
 )
-from stego.image import max_image_payload_bytes
+from stego.core import safe_filename
+from stego.image import (
+    IMAGE_METHODS,
+    decode_from_image,
+    default_encode_method,
+    encode_into_image,
+    load_cover_image,
+    max_image_payload_bytes,
+)
 
 
 def add_credentials_stdin_option(parser: argparse.ArgumentParser) -> None:
@@ -86,36 +90,53 @@ def encode_image(args: argparse.Namespace) -> None:
         raise ValueError("Image stego output must use the PNG format")
     ensure_output_differs_from_input(args.image, args.out, "Image")
     ensure_output_differs_from_payloads(args.out, args.in_file)
-    image = load_image(args.image)
+    image = load_cover_image(args.image)
+    method = args.method or default_encode_method(args.password)
+    filename = (
+        Path(args.in_file).name
+        if args.in_file and not getattr(args, "no_filename", False)
+        else None
+    )
     payload_limit = max_image_payload_bytes(
         image,
         password=args.password,
         compress=args.compress,
         comment=args.comment,
         expires=args.expires,
+        method=method,
     )
     payload = read_payload(args.message, args.in_file, max_bytes=payload_limit)
-    flags = 0
-    version = VERSION
-    if args.method in {"lsb-prng", "lsb-match-prng"}:
-        flags |= FLAG_PRNG
-        if args.method == "lsb-match-prng":
-            flags |= FLAG_LSB_MATCH
-        version = STREAMING_PRNG_VERSION
-    stego_data, _, _, _ = build_stego_payload(
+    stego_image = encode_into_image(
+        image,
         payload,
-        flags,
-        args.password,
-        args.compress,
-        args.comment,
-        args.expires,
-        version=version,
+        method=method,
+        password=args.password,
+        prng_key=args.prng_key,
+        compress=args.compress,
+        comment=args.comment,
+        expires=args.expires,
+        filename=filename,
     )
-    stego_image = embed_stego_data_in_image(
-        image, stego_data, args.method, args.prng_key
-    )
-    stego_image.save(args.out, format="PNG")
-    logging.info("Wrote stego image to %s", args.out)
+    # Write beside the target and rename, so an interrupted run leaves no half file.
+    staged = Path(args.out).with_name(f".{Path(args.out).name}.{os.urandom(6).hex()}")
+    try:
+        stego_image.save(staged, format="PNG")
+        os.replace(staged, args.out)
+    finally:
+        staged.unlink(missing_ok=True)
+    logging.info("Wrote stego image to %s (method %s)", args.out, method)
+
+
+def _write_metadata(args: argparse.Namespace, metadata: dict | None) -> None:
+    """Write the stored comment and file name for callers that ask for them."""
+    destination = getattr(args, "metadata_out", None)
+    if not destination:
+        return
+    details = {
+        "filename": safe_filename((metadata or {}).get("filename")),
+        "comment": (metadata or {}).get("comment") or "",
+    }
+    Path(destination).write_text(json.dumps(details), encoding="utf-8")
 
 
 def decode_image(args: argparse.Namespace) -> None:
@@ -123,14 +144,19 @@ def decode_image(args: argparse.Namespace) -> None:
     if args.out:
         ensure_output_differs_from_input(args.image, args.out, "Image")
     image = load_image(args.image)
-    stego_data = extract_stego_data_from_image(image, args.method, args.prng_key)
-    _, plaintext, _ = parse_stego_payload(stego_data, args.password)
+    plaintext, metadata = decode_from_image(
+        image, method=args.method, password=args.password, prng_key=args.prng_key
+    )
+    _write_metadata(args, metadata)
 
     if args.out:
         with open(args.out, "wb") as f:
             f.write(plaintext)
         logging.info("Wrote decoded payload to %s", args.out)
     else:
+        name = safe_filename((metadata or {}).get("filename"))
+        if name:
+            logging.info("Stored file name: %s", name)
         try:
             print(plaintext.decode("utf-8"))
         except UnicodeDecodeError:
@@ -149,12 +175,17 @@ def encode_audio(args: argparse.Namespace) -> None:
         compress=getattr(args, "compress", False),
         comment=getattr(args, "comment", None),
         expires=getattr(args, "expires", None),
+        store_filename=not getattr(args, "no_filename", False),
     )
 
 
 def decode_audio(args: argparse.Namespace) -> None:
     """Decode data from audio file."""
-    extract_data_from_audio(args.audio, args.out, password=args.password)
+    metadata: dict = {}
+    extract_data_from_audio(
+        args.audio, args.out, password=args.password, metadata_sink=metadata
+    )
+    _write_metadata(args, metadata)
 
 
 def encode_video(args: argparse.Namespace) -> None:
@@ -170,12 +201,17 @@ def encode_video(args: argparse.Namespace) -> None:
         compress=getattr(args, "compress", False),
         comment=getattr(args, "comment", None),
         expires=getattr(args, "expires", None),
+        store_filename=not getattr(args, "no_filename", False),
     )
 
 
 def decode_video(args: argparse.Namespace) -> None:
     """Decode data from video file."""
-    extract_data_from_video(args.video, args.out, password=args.password)
+    metadata: dict = {}
+    extract_data_from_video(
+        args.video, args.out, password=args.password, metadata_sink=metadata
+    )
+    _write_metadata(args, metadata)
 
 
 def encode_pdf(args: argparse.Namespace) -> None:
@@ -189,12 +225,17 @@ def encode_pdf(args: argparse.Namespace) -> None:
         compress=getattr(args, "compress", False),
         comment=getattr(args, "comment", None),
         expires=getattr(args, "expires", None),
+        store_filename=not getattr(args, "no_filename", False),
     )
 
 
 def decode_pdf(args: argparse.Namespace) -> None:
     """Decode data from PDF file."""
-    extract_data_from_pdf(args.pdf, args.out, password=args.password)
+    metadata: dict = {}
+    extract_data_from_pdf(
+        args.pdf, args.out, password=args.password, metadata_sink=metadata
+    )
+    _write_metadata(args, metadata)
 
 
 def encode_video_frame(args: argparse.Namespace) -> None:
@@ -208,24 +249,28 @@ def encode_video_frame(args: argparse.Namespace) -> None:
         message=getattr(args, "message", None),
         in_file=getattr(args, "in_file", None),
         password=args.password,
-        method=getattr(args, "method", "lsb"),
+        method=getattr(args, "method", None),
         prng_key=getattr(args, "prng_key", None),
         compress=getattr(args, "compress", False),
         comment=getattr(args, "comment", None),
         expires=getattr(args, "expires", None),
+        store_filename=not getattr(args, "no_filename", False),
     )
 
 
 def decode_video_frame(args: argparse.Namespace) -> None:
     """Decode data from video frame."""
     ensure_output_differs_from_input(args.video, args.out, "Video")
+    metadata: dict = {}
     plaintext = extract_data_from_video_frame(
         args.video,
         args.frame,
         password=args.password,
-        method=getattr(args, "method", "lsb"),
+        method=getattr(args, "method", None),
         prng_key=getattr(args, "prng_key", None),
+        metadata_sink=metadata,
     )
+    _write_metadata(args, metadata)
     with open(args.out, "wb") as f:
         f.write(plaintext)
     logging.info("Wrote decoded payload to %s", args.out)
@@ -256,6 +301,14 @@ def generate_file_association(args: argparse.Namespace) -> None:
     logging.info("Generated file association registry: %s", args.out)
 
 
+ENCODE_METHOD_HELP = (
+    "Default: lsb-secure with a password (no readable header), otherwise lsb"
+)
+DECODE_METHOD_HELP = (
+    "Default: detect lsb or lsb-secure; PRNG methods must be named"
+)
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Build argument parser for CLI."""
     parser = argparse.ArgumentParser(
@@ -278,14 +331,17 @@ def build_parser() -> argparse.ArgumentParser:
     enc_img.add_argument("--message", help="Text message to hide")
     enc_img.add_argument("--in-file", help="File to hide")
     enc_img.add_argument("--password", help="Encryption password")
-    enc_img.add_argument(
-        "--method", default="lsb", choices=["lsb", "lsb-prng", "lsb-match-prng"]
-    )
+    enc_img.add_argument("--method", choices=IMAGE_METHODS, help=ENCODE_METHOD_HELP)
     enc_img.add_argument("--prng-key", help="PRNG key for lsb-prng methods")
     add_credentials_stdin_option(enc_img)
     enc_img.add_argument("--compress", action="store_true", help="Compress payload")
     enc_img.add_argument("--comment", help="Metadata comment")
     enc_img.add_argument("--expires", help="Expiration date (ISO format)")
+    enc_img.add_argument(
+        "--no-filename",
+        action="store_true",
+        help="Do not store the payload file's name in the envelope",
+    )
     enc_img.set_defaults(func=encode_image)
 
     # Image decode
@@ -293,11 +349,10 @@ def build_parser() -> argparse.ArgumentParser:
     dec_img.add_argument("--image", required=True, help="Stego image path")
     dec_img.add_argument("--out", help="Output file path (prints to stdout if omitted)")
     dec_img.add_argument("--password", help="Decryption password")
-    dec_img.add_argument(
-        "--method", default="lsb", choices=["lsb", "lsb-prng", "lsb-match-prng"]
-    )
+    dec_img.add_argument("--method", choices=IMAGE_METHODS, help=DECODE_METHOD_HELP)
     dec_img.add_argument("--prng-key", help="PRNG key")
     add_credentials_stdin_option(dec_img)
+    dec_img.add_argument("--metadata-out", help=argparse.SUPPRESS)
     dec_img.set_defaults(func=decode_image)
 
     # Audio encode
@@ -323,6 +378,11 @@ def build_parser() -> argparse.ArgumentParser:
     enc_aud.add_argument("--compress", action="store_true")
     enc_aud.add_argument("--comment", help="Metadata comment")
     enc_aud.add_argument("--expires", help="Expiration date")
+    enc_aud.add_argument(
+        "--no-filename",
+        action="store_true",
+        help="Do not store the payload file's name in the envelope",
+    )
     enc_aud.set_defaults(func=encode_audio)
 
     # Audio decode
@@ -333,6 +393,7 @@ def build_parser() -> argparse.ArgumentParser:
     dec_aud.add_argument("--out", required=True, help="Output path")
     dec_aud.add_argument("--password", help="Decryption password")
     add_credentials_stdin_option(dec_aud)
+    dec_aud.add_argument("--metadata-out", help=argparse.SUPPRESS)
     dec_aud.set_defaults(func=decode_audio)
 
     # Video encode
@@ -361,6 +422,11 @@ def build_parser() -> argparse.ArgumentParser:
     enc_vid.add_argument("--compress", action="store_true")
     enc_vid.add_argument("--comment", help="Metadata comment")
     enc_vid.add_argument("--expires", help="Expiration date")
+    enc_vid.add_argument(
+        "--no-filename",
+        action="store_true",
+        help="Do not store the payload file's name in the envelope",
+    )
     enc_vid.set_defaults(func=encode_video)
 
     # Video decode
@@ -371,6 +437,7 @@ def build_parser() -> argparse.ArgumentParser:
     dec_vid.add_argument("--out", required=True, help="Output path")
     dec_vid.add_argument("--password", help="Decryption password")
     add_credentials_stdin_option(dec_vid)
+    dec_vid.add_argument("--metadata-out", help=argparse.SUPPRESS)
     dec_vid.set_defaults(func=decode_video)
 
     # PDF encode
@@ -393,6 +460,11 @@ def build_parser() -> argparse.ArgumentParser:
     enc_pdf.add_argument("--compress", action="store_true")
     enc_pdf.add_argument("--comment", help="Metadata comment")
     enc_pdf.add_argument("--expires", help="Expiration date")
+    enc_pdf.add_argument(
+        "--no-filename",
+        action="store_true",
+        help="Do not store the payload file's name in the envelope",
+    )
     enc_pdf.set_defaults(func=encode_pdf)
 
     # PDF decode
@@ -403,6 +475,7 @@ def build_parser() -> argparse.ArgumentParser:
     dec_pdf.add_argument("--out", required=True, help="Output path")
     dec_pdf.add_argument("--password", help="Decryption password")
     add_credentials_stdin_option(dec_pdf)
+    dec_pdf.add_argument("--metadata-out", help=argparse.SUPPRESS)
     dec_pdf.set_defaults(func=decode_pdf)
 
     # Video frame encode
@@ -415,14 +488,17 @@ def build_parser() -> argparse.ArgumentParser:
     enc_vf.add_argument("--message", help="Text message")
     enc_vf.add_argument("--in-file", help="File to hide")
     enc_vf.add_argument("--password", help="Encryption password")
-    enc_vf.add_argument(
-        "--method", default="lsb", choices=["lsb", "lsb-prng", "lsb-match-prng"]
-    )
+    enc_vf.add_argument("--method", choices=IMAGE_METHODS, help=ENCODE_METHOD_HELP)
     enc_vf.add_argument("--prng-key", help="PRNG key")
     add_credentials_stdin_option(enc_vf)
     enc_vf.add_argument("--compress", action="store_true")
     enc_vf.add_argument("--comment", help="Metadata comment")
     enc_vf.add_argument("--expires", help="Expiration date")
+    enc_vf.add_argument(
+        "--no-filename",
+        action="store_true",
+        help="Do not store the payload file's name in the envelope",
+    )
     enc_vf.set_defaults(func=encode_video_frame)
 
     # Video frame decode
@@ -433,11 +509,10 @@ def build_parser() -> argparse.ArgumentParser:
     dec_vf.add_argument("--frame", type=int, required=True, help="Frame index")
     dec_vf.add_argument("--out", required=True, help="Output path")
     dec_vf.add_argument("--password", help="Decryption password")
-    dec_vf.add_argument(
-        "--method", default="lsb", choices=["lsb", "lsb-prng", "lsb-match-prng"]
-    )
+    dec_vf.add_argument("--method", choices=IMAGE_METHODS, help=DECODE_METHOD_HELP)
     dec_vf.add_argument("--prng-key", help="PRNG key")
     add_credentials_stdin_option(dec_vf)
+    dec_vf.add_argument("--metadata-out", help=argparse.SUPPRESS)
     dec_vf.set_defaults(func=decode_video_frame)
 
     # QR code
@@ -450,7 +525,7 @@ def build_parser() -> argparse.ArgumentParser:
     decoder = subparsers.add_parser("portable-decoder", help="Create portable decoder")
     decoder.add_argument("--stego", required=True, help="Stego file path")
     decoder.add_argument("--out", required=True, help="Output zip path")
-    decoder.add_argument("--method", choices=["lsb", "lsb-prng", "lsb-match-prng"])
+    decoder.add_argument("--method", choices=IMAGE_METHODS)
     decoder.add_argument("--prng-key")
     decoder.add_argument("--password")
     add_credentials_stdin_option(decoder)
@@ -488,6 +563,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.func(args)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
+    except (MutagenError, PyPdfError) as exc:
+        parser.error(f"The file is damaged or not the expected type: {exc}")
 
 
 if __name__ == "__main__":

@@ -784,7 +784,7 @@ def test_media_selectors_include_verified_mp4_family_containers():
 def test_audio_preview_text_uses_mutagen_file_metadata(monkeypatch):
     from types import SimpleNamespace
 
-    import gui.main as gui_module
+    import gui.services as gui_module
 
     monkeypatch.setattr(
         gui_module,
@@ -800,7 +800,7 @@ def test_audio_preview_text_uses_mutagen_file_metadata(monkeypatch):
 def test_video_preview_reads_and_closes_first_frame(monkeypatch):
     import numpy as np
 
-    import gui.main as gui_module
+    import gui.services as gui_module
 
     class Reader:
         closed = False
@@ -1662,3 +1662,138 @@ def test_app_identity_installs_logo_icon(tk_root):
     assert refs, "expected icon PhotoImages to be retained"
     logo = branding.load_logo(tk_root, 44)
     assert logo is not None and logo.width() == 44
+
+
+# --- audit follow-ups ---
+
+
+def test_window_fits_a_small_screen():
+    from gui.services import clamp_geometry, window_size
+
+    width, height, min_width, min_height = window_size(1366, 768)
+    assert width <= 1366 and height <= 768 - 60
+    assert min_width <= width and min_height <= height
+    assert clamp_geometry("1400x920+100+100", 1366, 768) == "1366x708+0+60"
+
+
+def test_cancel_stops_a_running_job():
+    import threading
+    import time
+
+    from gui.jobs import Job, JobCancelled
+
+    job = Job()
+    timer = threading.Timer(0.3, job.cancel)
+    timer.start()
+    started = time.monotonic()
+    with pytest.raises(JobCancelled):
+        job.run([sys.executable, "-c", "import time; time.sleep(30)"])
+    assert time.monotonic() - started < 10
+    with pytest.raises(JobCancelled):
+        job.run([sys.executable, "-c", "pass"])
+
+
+def test_old_vault_still_opens_and_is_upgraded_on_save(tmp_path):
+    import json
+    import shutil
+
+    from gui.main import load_encrypted_vault, save_encrypted_vault
+
+    vault = tmp_path / "vault.json"
+    shutil.copy(Path(__file__).parent / "fixtures/formats/vault-200k.json", vault)
+    assert load_encrypted_vault(vault, "fixture-master") == {"name": "fixture-value"}
+    save_encrypted_vault(vault, "fixture-master", {"second": "value"})
+    assert json.loads(vault.read_text())["iterations"] == 600_000
+    assert load_encrypted_vault(vault, "fixture-master") == {
+        "name": "fixture-value",
+        "second": "value",
+    }
+
+
+@pytest.mark.parametrize("method", ["auto", "lsb-secure"])
+def test_capacity_estimate_matches_what_the_secure_method_can_hold(tmp_path, method):
+    from gui.main import ImageCapacityRequest, estimate_image_capacity_message
+    from stego import secure
+
+    cover = tmp_path / "cover.png"
+    Image.new("RGB", (32, 32)).save(cover)
+    limit = secure.capacity_bytes(Image.new("RGB", (32, 32)))
+    for size, fits in ((limit, True), (limit + 1, False)):
+        message = estimate_image_capacity_message(
+            ImageCapacityRequest(
+                str(cover), "", "x" * size, "pw", False, None, None, method
+            )
+        )
+        assert message.fits is fits
+
+
+def test_batch_decode_restores_the_stored_extension(tmp_path):
+    from gui.commands import apply_stored_suffixes
+
+    target = tmp_path / "photo_decoded.bin"
+    target.write_text("a,b")
+    (tmp_path / "0.json").write_text('{"filename": "table.csv"}')
+    apply_stored_suffixes([target], tmp_path)
+    assert (tmp_path / "photo_decoded.csv").read_text() == "a,b"
+
+
+@pytest.fixture
+def window(tk_root, monkeypatch, tmp_path):
+    from tkinter import messagebox
+
+    from gui.window import SteganographyGUI
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    shown = []
+    for name in ("showerror", "showinfo"):
+        monkeypatch.setattr(messagebox, name, lambda *args: shown.append(args))
+    app = SteganographyGUI(tk_root)
+    app.shown = shown
+    return app
+
+
+def _wait(app, condition, seconds=30):
+    import time
+
+    deadline = time.monotonic() + seconds
+    while not condition():
+        assert time.monotonic() < deadline, app.shown
+        app.root.update()
+        time.sleep(0.02)
+
+
+def test_window_encodes_then_shows_decoded_text_without_an_output_file(
+    window, tmp_path
+):
+    from gui.widgets import ResultPanel
+
+    cover, stego = tmp_path / "cover.png", tmp_path / "stego.png"
+    Image.new("RGB", (64, 64), (90, 120, 150)).save(cover)
+
+    window._encode_image(
+        str(cover), "meet at noon", "", "pw", str(stego), "auto", "", False, "", ""
+    )
+    assert all(button.instate(["disabled"]) for button in window.action_buttons)
+    _wait(window, lambda: window._job is None)
+    assert stego.is_file()
+    assert not any(button.instate(["disabled"]) for button in window.action_buttons)
+
+    panel = ResultPanel(window.root)
+    window._decode_image(str(stego), "pw", "", "auto", "", panel)
+    _wait(window, lambda: panel.data is not None)
+    assert panel.data == b"meet at noon"
+    assert panel.text.get("1.0", "end-1c") == "meet at noon"
+
+
+def test_method_picker_shows_the_key_only_for_keyed_methods(tk_root):
+    import tkinter as tk
+
+    from gui.widgets import MethodPicker
+
+    method = tk.StringVar(master=tk_root, value="auto")
+    picker = MethodPicker(tk_root, method, tk.StringVar(master=tk_root))
+    assert picker.box.get() == "Automatic"
+    assert not picker.key_frame.winfo_manager()
+    method.set("lsb-prng")
+    assert picker.key_frame.winfo_manager() == "pack"
