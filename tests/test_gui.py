@@ -784,7 +784,7 @@ def test_media_selectors_include_verified_mp4_family_containers():
 def test_audio_preview_text_uses_mutagen_file_metadata(monkeypatch):
     from types import SimpleNamespace
 
-    import gui.main as gui_module
+    import gui.services as gui_module
 
     monkeypatch.setattr(
         gui_module,
@@ -800,7 +800,7 @@ def test_audio_preview_text_uses_mutagen_file_metadata(monkeypatch):
 def test_video_preview_reads_and_closes_first_frame(monkeypatch):
     import numpy as np
 
-    import gui.main as gui_module
+    import gui.services as gui_module
 
     class Reader:
         closed = False
