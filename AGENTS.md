@@ -1,6 +1,6 @@
 # AGENTS.md — steganography-tk
 
-A Python 3 Tkinter desktop app plus CLI for hiding data: LSB steganography in images (key-derived pixel permutation, optional AES-256-GCM encryption with PBKDF2-SHA256 at 200k iterations), and embedding payloads in MP3/MP4 files.
+A Python 3 Tkinter desktop app plus CLI for hiding data: LSB steganography in images (password- or key-derived pixel permutation, optional AES-256-GCM encryption with PBKDF2-SHA256 at 600k iterations), and embedding payloads in MP3/MP4 files.
 
 ## Current state (verified 2026-12-04) — read before changing anything
 
@@ -50,9 +50,12 @@ docker build --target test -t stego-test . && docker run --rm stego-test   # ful
 
 ## Rules
 
+- Files written by earlier releases must keep decoding. `tests/test_format_compat.py` checks fixtures made at 62f27fe; never regenerate them to get a pass.
+- Format versions: 1–3 as before, 5 and 6 are encrypted 2 and 3 layouts, 4 is the headerless `lsb-secure` layout in `stego/secure.py`. Position order must not depend on `random.shuffle` or `randrange`.
+- GUI code: entry point `gui/main.py`, window `gui/window.py`, one mixin per area in `gui/views/`. Slow work goes through `_background` or `_run_command`.
 - The GUI must call the library functions directly (or `sys.executable` with a path relative to `__file__`), never a bare `python3` with a hard-coded directory.
 - Lossy outputs destroy LSB data. Always write PNG (or another lossless format) for image stego output, and refuse or warn on JPEG/lossy video output.
-- Crypto: AES-GCM with a fresh random salt and nonce per message, PBKDF2-SHA256 ≥ 200k iterations, header fields bound as AAD. Don't weaken these or add "custom" ciphers.
+- Crypto: AES-GCM with a fresh random salt and nonce per message, PBKDF2-SHA256 ≥ 600k iterations for anything newly written (older versions are read at 200k), header fields bound as AAD. Don't weaken these or add "custom" ciphers.
 - Every embed mode needs a round-trip test (embed → extract → identical bytes), a wrong-password test and a capacity-overflow test.
 - Don't commit virtualenvs, `pyvenv.cfg`, generated stego files or test outputs (`test_op.jpg`).
 

@@ -8,7 +8,23 @@ This project provides image and video-frame LSB steganography plus a desktop GUI
 
 ### Image LSB mode
 
-The `encode` and `decode` commands store bytes in image pixel least-significant bits. Encoded image output is PNG so those bits survive saving. JPEG and GIF are not supported as output formats. Optional encryption uses AES-GCM with a fresh salt and nonce and PBKDF2-SHA256 (200,000 iterations). New `lsb-prng` and `lsb-match-prng` images use a version 3 envelope and an incremental keyed permutation; the decoder still supports version 1 and 2 images. LSB and version 3 PRNG decoding read only the declared envelope; legacy version 1 and 2 PRNG decoding reconstructs the historical full-channel permutation to preserve compatibility, with a safety limit of 33,554,432 channel positions. Larger legacy PRNG carriers are refused; version 3 PRNG images do not use that legacy allocation path. When compression is enabled, plaintext plus metadata is limited to 64 MiB, and decoding enforces the same expansion limit.
+The `encode` and `decode` commands store bytes in image pixel least-significant bits. Output is always PNG so those bits survive saving; JPEG and GIF are not supported as output. The cover is rotated upright according to its EXIF orientation, and transparency is kept.
+
+| Method | Chosen when | What it does |
+| --- | --- | --- |
+| `lsb-secure` | default with a password | Positions and keys come from the password. There is no readable header. |
+| `lsb` | default without a password | Sequential bits with a readable `STG1` header. |
+| `lsb-prng`, `lsb-match-prng` | named with `--method` | Positions come from a separate `--prng-key`; the header is readable by anyone who has that key. |
+
+`decode` detects `lsb` and `lsb-secure` on its own; name the PRNG methods explicitly. `lsb-secure` removes the signature a scanner could search for, but it does not make the pixel changes statistically undetectable.
+
+Encryption is AES-GCM with a fresh salt and PBKDF2-SHA256 at 600,000 iterations. When a payload comes from a file, its name is stored with it (inside the encryption when there is a password) unless you pass `--no-filename`; it is left out automatically if there is no room. `--expires` takes `YYYY-MM-DD` (valid through that day) or an ISO date and time. Expiry is a courtesy that this tool honours, not a security control.
+
+When compression is enabled, plaintext plus metadata is limited to 64 MiB, and decoding enforces the same expansion limit.
+
+#### Compatibility
+
+This release reads everything earlier releases wrote. Earlier releases cannot read what this one writes **with a password** (`lsb-secure` images, and version 5 and 6 envelopes), or a key vault after it has been saved again. Unencrypted output stays readable by them. Version 1 and 2 PRNG images are decodable up to 33,554,432 channel positions.
 
 ### Video-frame LSB mode
 
@@ -39,6 +55,8 @@ Run the GUI with:
 ```bash
 python gui/main.py
 ```
+
+Leave the output field empty on a Reveal tab to see the decoded text in the window.
 
 On Unix-like systems, `./run.sh` creates the local environment and runs a temporary PNG round-trip demo. Pass CLI arguments to use the script as a convenience launcher.
 
