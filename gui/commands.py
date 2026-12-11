@@ -9,15 +9,14 @@ import zipfile
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
-
+from gui.constants import (
+    VIDEO_FRAME_FILE_EXTENSIONS,
+)
 from stego import (
     AUDIO_EXTS,
     MP4_CONTAINER_EXTS,
     VIDEO_EXTS,
     paths_refer_to_same_file,
-)
-from gui.constants import (
-    VIDEO_FRAME_FILE_EXTENSIONS,
 )
 
 
@@ -50,9 +49,10 @@ def build_image_decode_command(
         raise ValueError("Select a stego image.")
     if not output_path.strip():
         raise ValueError("Select an output file path for extracted data.")
-    return build_cli_command(
-        "decode", "--image", stego_path, "--out", output_path, "--method", method
-    )
+    command = build_cli_command("decode", "--image", stego_path, "--out", output_path)
+    if method != "auto":
+        command.extend(["--method", method])
+    return command
 
 
 def payload_source_arguments(message: str, payload_file: str) -> list[str]:
@@ -479,3 +479,20 @@ def run_batch_commands(
     if error is not None and on_finished is None:
         raise error
     return error
+
+
+def apply_stored_suffixes(destinations: Sequence[Path], metadata_dir: Path) -> None:
+    """Give batch-decoded files the extension their payload was stored with."""
+    for index, destination in enumerate(destinations):
+        try:
+            details = json.loads(
+                (metadata_dir / f"{index}.json").read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            continue
+        suffix = Path(details.get("filename") or "").suffix
+        if not suffix or suffix == destination.suffix or not destination.is_file():
+            continue
+        renamed = destination.with_suffix(suffix)
+        if not renamed.exists():
+            destination.rename(renamed)

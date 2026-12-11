@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 from typing import Sequence, TextIO
@@ -116,7 +117,13 @@ def encode_image(args: argparse.Namespace) -> None:
         expires=args.expires,
         filename=filename,
     )
-    stego_image.save(args.out, format="PNG")
+    # Write beside the target and rename, so an interrupted run leaves no half file.
+    staged = Path(args.out).with_name(f".{Path(args.out).name}.{os.urandom(6).hex()}")
+    try:
+        stego_image.save(staged, format="PNG")
+        os.replace(staged, args.out)
+    finally:
+        staged.unlink(missing_ok=True)
     logging.info("Wrote stego image to %s (method %s)", args.out, method)
 
 

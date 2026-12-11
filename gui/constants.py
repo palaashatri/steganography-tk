@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-
-
 from stego import (
     AUDIO_EXTS,
     MP4_CONTAINER_EXTS,
     VIDEO_EXTS,
 )
-
 
 IMAGE_FILE_EXTENSIONS = (".jpeg", ".jpg", ".png")
 

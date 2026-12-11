@@ -5,10 +5,9 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
-import threading
+import tkinter as tk
 import zipfile
 from pathlib import Path
-import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from mutagen.id3 import ID3
@@ -16,36 +15,38 @@ from mutagen.mp4 import MP4
 from PIL import Image, ImageSequence
 from pypdf import PdfReader
 
-from stego import (
-    MP4_CONTAINER_EXTS,
-)
-
 from gui import theme
+from gui.commands import (
+    build_file_association_action,
+    build_portable_decoder_action,
+    build_qr_command,
+    packaged_cli_path,
+)
 from gui.constants import (
     PORTABLE_DECODER_CREDENTIAL_NOTICE,
 )
 from gui.vault import (
     load_encrypted_vault,
-    save_encrypted_vault,
     load_plaintext_templates,
+    save_encrypted_vault,
     save_plaintext_templates,
     template_values_for_load,
-)
-from gui.commands import (
-    packaged_cli_path,
-    build_qr_command,
-    build_portable_decoder_action,
-    build_file_association_action,
 )
 from gui.widgets import (
     PADDING_SMALL,
     CapacityCalculator,
+    MethodPicker,
+)
+from stego import (
+    MP4_CONTAINER_EXTS,
 )
 
 try:
     from tkinterdnd2 import DND_FILES
 except Exception:
     DND_FILES = None
+
+
 
 
 class ToolsMixin:
@@ -137,24 +138,38 @@ class ToolsMixin:
         vault_btns = ttk.Frame(vault_box)
         vault_btns.pack(fill=tk.X, padx=10, pady=8)
 
+        def vault_work(work, done) -> None:
+            for button in (save_button, load_button):
+                button.state(["disabled"])
+            self._set_status("Unlocking key vault…")
+
+            def finished(value, error) -> None:
+                for button in (save_button, load_button):
+                    button.state(["!disabled"])
+                self._set_status("Ready")
+                done(value, error)
+
+            self._background(work, finished)
+
         def save_key():
             if not key_name.get() or not key_value.get() or not master_pwd.get():
                 messagebox.showerror(
                     "Error", "Provide key name, key value, and master password."
                 )
                 return
-            try:
-                self._save_vault(
-                    master_pwd.get(), {key_name.get(): key_value.get()}
-                )
-            except Exception as exc:
-                reason = str(exc) or (
-                    "The master password may be incorrect or the vault may be damaged. "
-                    "The existing vault was not changed."
-                )
-                messagebox.showerror("Error", f"Could not save key: {reason}")
-                return
-            messagebox.showinfo("Success", "Key saved.")
+            password, entry = master_pwd.get(), {key_name.get(): key_value.get()}
+
+            def done(_value, error) -> None:
+                if error is not None:
+                    reason = str(error) or (
+                        "The master password may be incorrect or the vault may be "
+                        "damaged. The existing vault was not changed."
+                    )
+                    messagebox.showerror("Error", f"Could not save key: {reason}")
+                    return
+                messagebox.showinfo("Success", "Key saved.")
+
+            vault_work(lambda: self._save_vault(password, entry), done)
 
         def load_key():
             if not key_name.get() or not master_pwd.get():
@@ -162,19 +177,29 @@ class ToolsMixin:
                     "Error", "Provide key name and master password."
                 )
                 return
-            keys = self._load_vault(master_pwd.get())
-            if key_name.get() not in keys:
-                messagebox.showerror("Error", "Key not found in vault.")
-                return
-            value = keys[key_name.get()]
-            key_value.set(value)
-            self._copy_to_clipboard(value)
-            messagebox.showinfo("Success", "Key loaded and copied to clipboard.")
+            name, password = key_name.get(), master_pwd.get()
 
-        ttk.Button(vault_btns, text="Save Key", command=save_key).pack(side=tk.LEFT)
-        ttk.Button(vault_btns, text="Load Key", command=load_key).pack(
-            side=tk.LEFT, padx=6
-        )
+            def done(keys, error) -> None:
+                if error is not None:
+                    messagebox.showerror(
+                        "Error",
+                        str(error) or "Wrong master password, or the vault is damaged.",
+                    )
+                elif name not in keys:
+                    messagebox.showerror("Error", "Key not found in vault.")
+                else:
+                    key_value.set(keys[name])
+                    self._copy_to_clipboard(keys[name])
+                    messagebox.showinfo(
+                        "Success", "Key loaded and copied to clipboard."
+                    )
+
+            vault_work(lambda: self._load_vault(password), done)
+
+        save_button = ttk.Button(vault_btns, text="Save Key", command=save_key)
+        save_button.pack(side=tk.LEFT)
+        load_button = ttk.Button(vault_btns, text="Load Key", command=load_key)
+        load_button.pack(side=tk.LEFT, padx=6)
 
         templates_box = ttk.Labelframe(container, text="Templates")
         templates_box.pack(fill=tk.X, pady=(6, 0))
@@ -243,7 +268,7 @@ class ToolsMixin:
             filetypes=[("PNG", "*.png")],
         )
 
-        ttk.Button(
+        self._action_button(
             qr_box,
             text="Generate QR",
             command=lambda: self._run_command(
@@ -256,7 +281,7 @@ class ToolsMixin:
         portable_box.pack(fill=tk.X, pady=(6, 0))
         port_in = tk.StringVar(master=self.root)
         port_out = tk.StringVar(master=self.root)
-        port_method = tk.StringVar(master=self.root, value="lsb")
+        port_method = tk.StringVar(master=self.root, value="auto")
         port_frame = tk.StringVar(master=self.root)
 
         self._file_row(
@@ -275,16 +300,9 @@ class ToolsMixin:
             wraplength=620,
             justify=tk.LEFT,
         ).pack(anchor=tk.W, padx=10, pady=(4, 8))
-        port_row = ttk.Frame(portable_box)
-        port_row.pack(fill=tk.X, padx=10, pady=(0, 8))
-        ttk.Label(port_row, text="Method").pack(side=tk.LEFT)
-        ttk.Combobox(
-            port_row,
-            textvariable=port_method,
-            state="readonly",
-            values=["lsb", "lsb-prng", "lsb-match-prng"],
-            width=18,
-        ).pack(side=tk.LEFT, padx=8)
+        MethodPicker(portable_box, port_method, tk.StringVar(master=self.root)).pack(
+            fill=tk.X, padx=10, pady=(0, 8)
+        )
 
         ttk.Label(portable_box, text="Video frame index").pack(anchor=tk.W, padx=10)
         ttk.Entry(portable_box, textvariable=port_frame).pack(
@@ -301,8 +319,9 @@ class ToolsMixin:
                 messagebox.showerror("Error", "Select an output ZIP.")
                 return
 
+            method = port_method.get()
             arguments = {
-                "method": port_method.get() or None,
+                "method": None if method == "auto" else method,
                 "frame": port_frame.get() or None,
             }
             if not getattr(sys, "frozen", False):
@@ -314,59 +333,44 @@ class ToolsMixin:
                     messagebox.showerror("Error", str(exc))
                     return
                 assert cmd is not None
-                self._run_command(cmd, "Portable decoder")
+                self._run_command(cmd, "Portable decoder", output=output_path)
                 return
 
-            def task():
-                self.root.after(
-                    0, lambda: self._set_status("Portable decoder in progress")
+            cli_path = packaged_cli_path()
+            if self._start_job("Portable decoder") is None:
+                return
+
+            def work() -> None:
+                build_portable_decoder_action(
+                    stego_path,
+                    output_path,
+                    frozen=True,
+                    cli_path=cli_path,
+                    **arguments,
                 )
-                self.root.after(0, self.status.start)
-                try:
-                    build_portable_decoder_action(
-                        stego_path,
-                        output_path,
-                        frozen=True,
-                        cli_path=packaged_cli_path(),
-                        **arguments,
-                    )
-                except Exception as exc:
-                    error = str(exc)
-                    self.root.after(0, self.status.stop)
-                    self.root.after(
-                        0, lambda: self._set_status("Portable decoder failed")
-                    )
-                    self.root.after(
-                        0,
-                        lambda: self._add_history(
-                            "Portable decoder", "Failed", error[:200]
-                        ),
-                    )
-                    self.root.after(
-                        0, lambda e=error: messagebox.showerror("Error", e)
-                    )
+
+            def done(_value, error) -> None:
+                self._finish_job()
+                if error is not None:
+                    self._set_status("Portable decoder failed")
+                    self._add_history("Portable decoder", "Failed", str(error)[:200])
+                    messagebox.showerror("Error", str(error))
                     return
-
-                self.root.after(0, self.status.stop)
-                self.root.after(
-                    0, lambda: self._set_status("Portable decoder complete")
+                self._set_status("Portable decoder complete")
+                self._add_history(
+                    "Portable decoder", "Success", f"Created {output_path}"
                 )
-                self.root.after(
-                    0,
-                    lambda: self._add_history(
-                        "Portable decoder", "Success", f"Created {output_path}"
-                    ),
-                )
-                self.root.after(
-                    0,
-                    lambda: messagebox.showinfo(
-                        "Success", f"Portable decoder created at {output_path}"
-                    ),
+                messagebox.showinfo(
+                    "Success", f"Portable decoder created at {output_path}"
                 )
 
-            threading.Thread(target=task, daemon=True).start()
+            # Archive writing runs in-process here, so Cancel has nothing to stop.
+            self.status.cancel_button.pack_forget()
+            self._background(work, done)
 
-        ttk.Button(portable_box, text="Create Decoder", command=run_portable).pack(
+        self._action_button(
+            portable_box, text="Create Decoder", command=run_portable
+        ).pack(
             anchor=tk.W, padx=10, pady=(0, 10)
         )
 
@@ -482,11 +486,23 @@ class ToolsMixin:
             if not path:
                 messagebox.showerror("Error", "Select a file.")
                 return
-            h = hashlib.sha256()
-            with open(path, "rb") as f:
-                for chunk in iter(lambda: f.read(8192), b""):
-                    h.update(chunk)
-            hash_result.set(h.hexdigest())
+
+            def work() -> str:
+                digest = hashlib.sha256()
+                with open(path, "rb") as source:
+                    for chunk in iter(lambda: source.read(1 << 20), b""):
+                        digest.update(chunk)
+                return digest.hexdigest()
+
+            def done(value, error) -> None:
+                if error is not None:
+                    hash_result.set("")
+                    messagebox.showerror("Error", str(error))
+                else:
+                    hash_result.set(value)
+
+            hash_result.set("Computing…")
+            self._background(work, done)
 
         ttk.Button(hash_box, text="Compute Hash", command=calc_hash).pack(
             anchor=tk.W, padx=10, pady=(0, 8)
@@ -602,3 +618,7 @@ class ToolsMixin:
 
     def _save_templates(self, templates: dict[str, dict[str, str]]) -> None:
         save_plaintext_templates(self._templates_path(), templates)
+
+    def _copy_to_clipboard(self, text: str) -> None:
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text)

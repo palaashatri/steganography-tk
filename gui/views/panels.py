@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
+import threading
 import time
-from pathlib import Path
 import tkinter as tk
+from pathlib import Path
 from tkinter import filedialog, ttk
-from PIL import ImageTk
+from typing import Any, Callable
 
-from PIL import Image
+from PIL import Image, ImageTk
 from pypdf import PdfReader
 
-
 from gui.services import (
-    handle_dnd_drop,
     get_audio_preview_text,
+    handle_dnd_drop,
     load_video_preview_frame,
 )
 from gui.widgets import (
@@ -26,67 +26,101 @@ try:
 except Exception:
     DND_FILES = None
 
+from queue import Empty, Queue
+
 
 class PanelsMixin:
     """Previews, history and shared form rows."""
 
-    def _update_image_preview(self, path: str) -> None:
+    def _background(
+        self, work: Callable[[], Any], done: Callable[[Any, Exception | None], None]
+    ) -> None:
+        """Run ``work`` off the UI thread and hand its result back on it."""
+        results: Queue = Queue()
+
+        def run() -> None:
+            try:
+                results.put((work(), None))
+            except Exception as exc:
+                results.put((None, exc))
+
+        def poll() -> None:
+            try:
+                value, error = results.get_nowait()
+            except Empty:
+                self.root.after(40, poll)
+                return
+            done(value, error)
+
+        threading.Thread(target=run, daemon=True).start()
+        self.root.after(40, poll)
+
+    def _preview(
+        self,
+        kind: str,
+        label: ttk.Label,
+        path: str,
+        load: Callable[[str], Any],
+    ) -> None:
+        """Load a preview in the background; only the newest request is shown."""
+        generation = self._background_generation.get(kind, 0) + 1
+        self._background_generation[kind] = generation
         if not path:
-            self.preview_image.configure(text="No image selected", image="")
-            self._preview_image_ref = None
+            label.configure(text=f"No {'PDF' if kind == 'pdf' else kind} selected")
+            if kind in ("image", "video"):
+                label.configure(image="")
+                setattr(self, f"_preview_{kind}_ref", None)
             return
-        try:
-            img = Image.open(path)
-            img.thumbnail((260, 200))
-            tk_img = ImageTk.PhotoImage(img)
-            self.preview_image.configure(image=tk_img, text="")
-            self._preview_image_ref = tk_img
-        except Exception:
-            self.preview_image.configure(text="Preview unavailable", image="")
-            self._preview_image_ref = None
+        label.configure(text="Loading preview…")
+
+        def done(result: Any, error: Exception | None) -> None:
+            if generation != self._background_generation[kind]:
+                return
+            if error is not None:
+                label.configure(text="Preview unavailable")
+                if kind in ("image", "video"):
+                    label.configure(image="")
+                    setattr(self, f"_preview_{kind}_ref", None)
+            elif isinstance(result, str):
+                label.configure(text=result)
+            else:
+                photo = ImageTk.PhotoImage(result)
+                label.configure(image=photo, text="")
+                setattr(self, f"_preview_{kind}_ref", photo)
+
+        self._background(lambda: load(path), done)
+
+    def _update_image_preview(self, path: str) -> None:
+        def load(source: str):
+            image = Image.open(source)
+            image.thumbnail((260, 200))
+            return image
+
+        self._preview("image", self.preview_image, path, load)
 
     def _update_audio_preview(self, path: str) -> None:
-        if not path:
-            self.preview_audio.configure(text="No audio selected")
-            return
-        try:
-            self.preview_audio.configure(text=get_audio_preview_text(path))
-        except Exception:
-            self.preview_audio.configure(text="Preview unavailable")
+        self._preview("audio", self.preview_audio, path, get_audio_preview_text)
 
     def _update_video_preview(self, path: str) -> None:
-        if not path:
-            self.preview_video.configure(text="No video selected", image="")
-            self._preview_video_ref = None
-            return
-        try:
-            img = load_video_preview_frame(path)
-            img.thumbnail((260, 160))
-            tk_img = ImageTk.PhotoImage(img)
-            self.preview_video.configure(image=tk_img, text="")
-            self._preview_video_ref = tk_img
-        except Exception:
-            self.preview_video.configure(text="Preview unavailable", image="")
-            self._preview_video_ref = None
+        def load(source: str):
+            image = load_video_preview_frame(source)
+            image.thumbnail((260, 160))
+            return image
+
+        self._preview("video", self.preview_video, path, load)
 
     def _update_pdf_preview(self, path: str) -> None:
-        if not path:
-            self.preview_pdf.configure(text="No PDF selected")
-            return
-        try:
-            reader = PdfReader(path)
+        def load(source: str) -> str:
+            reader = PdfReader(source)
             pages = len(reader.pages)
             snippet = ""
             if pages:
                 snippet = reader.pages[0].extract_text() or ""
                 snippet = " ".join(snippet.split())[:280]
-            name = Path(path).name
-            info = f"{name}\nPages: {pages}"
-            if snippet:
-                info += f"\n{snippet}"
-            self.preview_pdf.configure(text=info)
-        except Exception:
-            self.preview_pdf.configure(text="Preview unavailable")
+            info = f"{Path(source).name}\nPages: {pages}"
+            return f"{info}\n{snippet}" if snippet else info
+
+        self._preview("pdf", self.preview_pdf, path, load)
 
     def _build_history_tab(self, parent: ttk.Frame) -> None:
         container = ttk.Frame(parent)

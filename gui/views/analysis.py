@@ -4,9 +4,15 @@ from __future__ import annotations
 
 import tkinter as tk
 from tkinter import messagebox, ttk
+from typing import Callable
 
 from PIL import Image, ImageChops
 
+from gui.services import (
+    compute_psnr,
+    format_pair_chi_square_feedback,
+)
+from gui.widgets import HEADER_METHODS, MethodPicker
 from stego import (
     FLAG_COMPRESSED,
     FLAG_ENCRYPTED,
@@ -20,15 +26,12 @@ from stego import (
 )
 from stego.detect import lsb_pair_chi_square
 
-from gui.services import (
-    compute_psnr,
-    format_pair_chi_square_feedback,
-)
-
 try:
     from tkinterdnd2 import DND_FILES
 except Exception:
     DND_FILES = None
+
+
 
 
 class AnalysisMixin:
@@ -115,19 +118,8 @@ class AnalysisMixin:
             filetypes=[("Images", "*.png *.jpg *.jpeg *.gif")],
         )
 
-        detect_row = ttk.Frame(detect)
-        detect_row.pack(fill=tk.X, padx=10, pady=(0, 8))
-        ttk.Label(detect_row, text="Method").pack(side=tk.LEFT)
-        ttk.Combobox(
-            detect_row,
-            textvariable=detect_method,
-            state="readonly",
-            values=["lsb", "lsb-prng", "lsb-match-prng"],
-            width=18,
-        ).pack(side=tk.LEFT, padx=8)
-        ttk.Label(detect_row, text="PRNG key").pack(side=tk.LEFT, padx=(16, 0))
-        ttk.Entry(detect_row, textvariable=detect_prng, width=28).pack(
-            side=tk.LEFT, padx=8
+        MethodPicker(detect, detect_method, detect_prng, methods=HEADER_METHODS).pack(
+            fill=tk.X, padx=10, pady=(0, 8)
         )
 
         ttk.Button(
@@ -157,19 +149,8 @@ class AnalysisMixin:
             sec_image,
             filetypes=[("Images", "*.png *.jpg *.jpeg *.gif")],
         )
-        sec_row = ttk.Frame(security)
-        sec_row.pack(fill=tk.X, padx=10, pady=(0, 8))
-        ttk.Label(sec_row, text="Method").pack(side=tk.LEFT)
-        ttk.Combobox(
-            sec_row,
-            textvariable=sec_method,
-            state="readonly",
-            values=["lsb", "lsb-prng", "lsb-match-prng"],
-            width=18,
-        ).pack(side=tk.LEFT, padx=8)
-        ttk.Label(sec_row, text="PRNG key").pack(side=tk.LEFT, padx=(16, 0))
-        ttk.Entry(sec_row, textvariable=sec_prng, width=28).pack(
-            side=tk.LEFT, padx=8
+        MethodPicker(security, sec_method, sec_prng, methods=HEADER_METHODS).pack(
+            fill=tk.X, padx=10, pady=(0, 8)
         )
 
         ttk.Button(
@@ -181,31 +162,41 @@ class AnalysisMixin:
         ).pack(anchor=tk.W, padx=10, pady=(0, 8))
         add_result_label(security, sec_result, bottom_padding=8)
 
+    def _analysis_task(
+        self, action: str, result_var: tk.StringVar, work: Callable[[], str]
+    ) -> None:
+        """Run an analysis off the UI thread and show its one-line result."""
+
+        def done(result, error) -> None:
+            if error is not None:
+                result_var.set("")
+                messagebox.showerror("Error", str(error))
+                return
+            result_var.set(result)
+            self._add_history(action, "Success", result)
+
+        result_var.set("Working…")
+        self._background(work, done)
+
     def _analyze_images(
         self, original: str, stego: str, diff_out: str, result_var: tk.StringVar
     ) -> None:
         if not original or not stego:
             messagebox.showerror("Error", "Select both original and stego images.")
             return
-        try:
+
+        def work() -> str:
             img_a = Image.open(original).convert("RGB")
             img_b = Image.open(stego).convert("RGB")
             if img_a.size != img_b.size:
-                messagebox.showerror(
-                    "Error", "Images must be the same size for comparison."
-                )
-                return
-            diff = ImageChops.difference(img_a, img_b)
-            psnr = compute_psnr(img_a, img_b)
+                raise ValueError("Images must be the same size for comparison.")
+            result = f"PSNR: {compute_psnr(img_a, img_b):.2f} dB"
             if diff_out:
-                diff.save(diff_out)
-            result = f"PSNR: {psnr:.2f} dB"
-            if diff_out:
+                ImageChops.difference(img_a, img_b).save(diff_out)
                 result += f" | Diff saved: {diff_out}"
-            result_var.set(result)
-            self._add_history("Analyze", "Success", result)
-        except Exception as exc:
-            messagebox.showerror("Error", str(exc))
+            return result
+
+        self._analysis_task("Analyze", result_var, work)
 
     def _detect_image(
         self,
@@ -217,20 +208,23 @@ class AnalysisMixin:
         if not image_path:
             messagebox.showerror("Error", "Select an image.")
             return
-        try:
+        if method not in HEADER_METHODS:
+            messagebox.showerror("Error", "Unknown method")
+            return
+        if method != "lsb" and not prng_key:
+            messagebox.showerror("Error", "PRNG key required for PRNG methods.")
+            return
+
+        def work() -> str:
             image = load_image(image_path)
             heuristic = format_pair_chi_square_feedback(lsb_pair_chi_square(image))
-            if method not in ("lsb", "lsb-prng", "lsb-match-prng"):
-                raise ValueError("Unknown method")
-            if method != "lsb" and not prng_key:
-                messagebox.showerror("Error", "PRNG key required for PRNG methods.")
-                return
             try:
                 header = extract_image_header(image, method, prng_key)
             except ValueError:
-                result_var.set(f"No stego header detected. {heuristic}")
-                return
-
+                return (
+                    "No stego header detected (password-scattered payloads have "
+                    f"none). {heuristic}"
+                )
             flags = []
             if header.flags & FLAG_ENCRYPTED:
                 flags.append("Encrypted")
@@ -243,14 +237,12 @@ class AnalysisMixin:
             payload = (
                 "Image" if (header.flags & FLAG_PAYLOAD_IMAGE) else "Text/File"
             )
-            result = (
+            return (
                 f"Stego header detected | Payload: {payload} | "
                 f"Flags: {', '.join(flags) or 'None'}\n{heuristic}"
             )
-            result_var.set(result)
-            self._add_history("Detect", "Success", result)
-        except Exception as exc:
-            messagebox.showerror("Error", str(exc))
+
+        self._analysis_task("Detect", result_var, work)
 
     def _security_analysis(
         self,
@@ -262,12 +254,13 @@ class AnalysisMixin:
         if not image_path:
             messagebox.showerror("Error", "Select an image.")
             return
-        try:
+
+        def work() -> str:
             stego_data = extract_stego_data_from_image(
                 load_image(image_path), method, prng_key
             )
-            header = parse_header(stego_data)
-            flags = header.flags
+            header_length = 12 + stego_data[6] + stego_data[7]
+            flags = parse_header(stego_data[:header_length]).flags
             score = 0
             if flags & FLAG_ENCRYPTED:
                 score += 2
@@ -282,11 +275,9 @@ class AnalysisMixin:
                 rating = "High"
             elif score >= 2:
                 rating = "Medium"
-            result = (
+            return (
                 f"Security setting score: {rating} (score {score}); "
                 "this is a configuration summary, not a security guarantee."
             )
-            result_var.set(result)
-            self._add_history("Security analysis", "Success", result)
-        except Exception as exc:
-            messagebox.showerror("Error", str(exc))
+
+        self._analysis_task("Security analysis", result_var, work)

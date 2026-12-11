@@ -6,14 +6,15 @@ import sys
 import tkinter as tk
 
 from gui import branding, theme
-from gui.views.shell import ShellMixin
-from gui.views.hide import HideMixin
-from gui.views.reveal import RevealMixin
-from gui.views.tools import ToolsMixin
-from gui.views.batch import BatchMixin
-from gui.views.analysis import AnalysisMixin
-from gui.views.panels import PanelsMixin
+from gui.services import clamp_geometry, window_size
 from gui.views.actions import ActionsMixin
+from gui.views.analysis import AnalysisMixin
+from gui.views.batch import BatchMixin
+from gui.views.hide import HideMixin
+from gui.views.panels import PanelsMixin
+from gui.views.reveal import RevealMixin
+from gui.views.shell import ShellMixin
+from gui.views.tools import ToolsMixin
 from gui.widgets import HistoryItem
 
 
@@ -58,23 +59,31 @@ class SteganographyGUI(
             except Exception:
                 pass
 
-        self.root.geometry("1400x920")
-        self.root.minsize(1100, 750)
+        screen = (self.root.winfo_screenwidth(), self.root.winfo_screenheight())
+        width, height, min_width, min_height = window_size(*screen)
+        self.root.geometry(f"{width}x{height}")
+        self.root.minsize(min_width, min_height)
         self.history: list[HistoryItem] = []
         self.preview_visible = tk.BooleanVar(master=self.root, value=True)
         self.recent_files: list[str] = []
+        self.action_buttons: list = []
+        self._job = None
+        self._preview_kind: str | None = "image"
+        self._background_generation: dict[str, int] = {}
         self.preferences = self._load_preferences()
 
         # Restore window geometry
         if "geometry" in self.preferences:
             try:
-                self.root.geometry(self.preferences["geometry"])
+                self.root.geometry(
+                    clamp_geometry(self.preferences["geometry"], *screen)
+                )
             except Exception:
                 pass
 
         # Logo on window/Dock/taskbar instead of the default Python icon
         self._icon_refs = branding.apply_app_identity(self.root)
-        self._logo_image = branding.load_logo(self.root, 52)
+        self._logo_image = branding.load_logo(self.root, 32)
 
         # Theme first so classic tk widgets pick up palette defaults
         theme.apply(self.root, "dark" if self._detect_dark_mode() else "light")

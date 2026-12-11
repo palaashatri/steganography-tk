@@ -2,31 +2,52 @@
 
 from __future__ import annotations
 
-import threading
 import tkinter as tk
+from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
 
-
-
 from gui.commands import (
-    build_secret_command,
     build_cli_command,
+    build_secret_command,
     plan_batch_output_paths,
     run_batch_commands,
 )
+from gui.widgets import PADDING_SMALL
 
 try:
     from tkinterdnd2 import DND_FILES
 except Exception:
     DND_FILES = None
 
+import shutil
+import tempfile
+
+from gui.commands import apply_stored_suffixes
+from gui.jobs import JobCancelled
+from gui.widgets import (
+    KEYED_METHODS,
+    FormPage,
+    MethodPicker,
+    method_arguments,
+)
+
 
 class BatchMixin:
     """Batch image operations."""
 
     def _build_batch_tab(self, parent: ttk.Frame) -> None:
-        container = ttk.Frame(parent)
+        sub_notebook = ttk.Notebook(parent)
+        sub_notebook.pack(
+            fill=tk.BOTH, expand=True, padx=PADDING_SMALL, pady=PADDING_SMALL
+        )
+        encode_page = FormPage(sub_notebook)
+        decode_page = FormPage(sub_notebook)
+        sub_notebook.add(encode_page, text="Batch Hide")
+        sub_notebook.add(decode_page, text="Batch Reveal")
+        container = ttk.Frame(encode_page.interior)
         container.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
+        dec_container = ttk.Frame(decode_page.interior)
+        dec_container.pack(fill=tk.BOTH, expand=True, padx=12, pady=12)
 
         batch_encode = ttk.Labelframe(container, text="Batch Encode Images")
         batch_encode.pack(fill=tk.BOTH, expand=True, pady=(0, 12))
@@ -60,7 +81,7 @@ class BatchMixin:
         msg_var = tk.StringVar(master=self.root)
         pwd_var = tk.StringVar(master=self.root)
         out_dir_var = tk.StringVar(master=self.root)
-        method_var = tk.StringVar(master=self.root, value="lsb")
+        method_var = tk.StringVar(master=self.root, value="auto")
         prng_var = tk.StringVar(master=self.root)
         compress_var = tk.BooleanVar(master=self.root, value=False)
 
@@ -75,26 +96,15 @@ class BatchMixin:
             fill=tk.X, padx=10, pady=(0, 6)
         )
 
-        method_row = ttk.Frame(batch_encode)
-        method_row.pack(fill=tk.X, padx=10, pady=(0, 6))
-        ttk.Label(method_row, text="Method").pack(side=tk.LEFT)
-        ttk.Combobox(
-            method_row,
-            textvariable=method_var,
-            state="readonly",
-            values=["lsb", "lsb-prng", "lsb-match-prng"],
-            width=18,
-        ).pack(side=tk.LEFT, padx=8)
-        ttk.Label(method_row, text="PRNG key").pack(side=tk.LEFT, padx=(16, 0))
-        ttk.Entry(method_row, textvariable=prng_var, width=28).pack(
-            side=tk.LEFT, padx=8
+        MethodPicker(batch_encode, method_var, prng_var).pack(
+            fill=tk.X, padx=10, pady=(0, 6)
         )
 
         ttk.Checkbutton(
             batch_encode, text="Compress payload", variable=compress_var
         ).pack(anchor=tk.W, padx=10)
 
-        out_row = ttk.Frame(batch_encode)
+        out_row = ttk.Frame(encode_page.footer)
         out_row.pack(fill=tk.X, padx=10, pady=(6, 8))
         ttk.Label(out_row, text="Output folder").pack(side=tk.LEFT)
         ttk.Entry(out_row, textvariable=out_dir_var).pack(
@@ -106,9 +116,10 @@ class BatchMixin:
             command=lambda: out_dir_var.set(filedialog.askdirectory()),
         ).pack(side=tk.LEFT)
 
-        ttk.Button(
-            batch_encode,
+        self._action_button(
+            encode_page.footer,
             text="Run Batch Encode",
+            style="Primary.TButton",
             command=lambda: self._batch_encode_images(
                 files_var,
                 msg_var.get(),
@@ -120,7 +131,7 @@ class BatchMixin:
             ),
         ).pack(anchor=tk.W, padx=10, pady=(0, 10))
 
-        batch_decode = ttk.Labelframe(container, text="Batch Decode Images")
+        batch_decode = ttk.Labelframe(dec_container, text="Batch Decode Images")
         batch_decode.pack(fill=tk.BOTH, expand=True)
 
         dec_files = []
@@ -153,7 +164,7 @@ class BatchMixin:
 
         dec_pwd_var = tk.StringVar(master=self.root)
         dec_out_dir = tk.StringVar(master=self.root)
-        dec_method = tk.StringVar(master=self.root, value="lsb")
+        dec_method = tk.StringVar(master=self.root, value="auto")
         dec_prng = tk.StringVar(master=self.root)
 
         ttk.Label(batch_decode, text="Password (optional)").pack(
@@ -163,22 +174,11 @@ class BatchMixin:
             fill=tk.X, padx=10, pady=(0, 6)
         )
 
-        dec_method_row = ttk.Frame(batch_decode)
-        dec_method_row.pack(fill=tk.X, padx=10, pady=(0, 6))
-        ttk.Label(dec_method_row, text="Method").pack(side=tk.LEFT)
-        ttk.Combobox(
-            dec_method_row,
-            textvariable=dec_method,
-            state="readonly",
-            values=["lsb", "lsb-prng", "lsb-match-prng"],
-            width=18,
-        ).pack(side=tk.LEFT, padx=8)
-        ttk.Label(dec_method_row, text="PRNG key").pack(side=tk.LEFT, padx=(16, 0))
-        ttk.Entry(dec_method_row, textvariable=dec_prng, width=28).pack(
-            side=tk.LEFT, padx=8
+        MethodPicker(batch_decode, dec_method, dec_prng).pack(
+            fill=tk.X, padx=10, pady=(0, 6)
         )
 
-        out_dec_row = ttk.Frame(batch_decode)
+        out_dec_row = ttk.Frame(decode_page.footer)
         out_dec_row.pack(fill=tk.X, padx=10, pady=(6, 8))
         ttk.Label(out_dec_row, text="Output folder").pack(side=tk.LEFT)
         ttk.Entry(out_dec_row, textvariable=dec_out_dir).pack(
@@ -190,9 +190,10 @@ class BatchMixin:
             command=lambda: dec_out_dir.set(filedialog.askdirectory()),
         ).pack(side=tk.LEFT)
 
-        ttk.Button(
-            batch_decode,
+        self._action_button(
+            decode_page.footer,
             text="Run Batch Decode",
+            style="Primary.TButton",
             command=lambda: self._batch_decode_images(
                 dec_files,
                 dec_pwd_var.get(),
@@ -221,7 +222,10 @@ class BatchMixin:
         if not output_dir:
             messagebox.showerror("Error", "Select an output folder.")
             return
-        if method in ("lsb-prng", "lsb-match-prng") and not prng_key:
+        if method == "lsb-secure" and not password:
+            messagebox.showerror("Error", "Password-scattered needs a password.")
+            return
+        if method in KEYED_METHODS and not prng_key:
             messagebox.showerror(
                 "Error", "PRNG key is required for the selected method."
             )
@@ -247,8 +251,7 @@ class BatchMixin:
                 str(destination),
                 "--message",
                 message,
-                "--method",
-                method,
+                *method_arguments(method),
             )
             if compress:
                 command.append("--compress")
@@ -258,52 +261,44 @@ class BatchMixin:
             commands.append(command)
             credential_inputs.append(credential_input)
 
+        job = self._start_job("Batch encode")
+        if job is None:
+            return
+        completed: list[int] = []
+
         def on_progress(index: int, total: int) -> None:
+            completed.append(index)
             self.root.after(
                 0,
-                lambda i=index, count=total: self._set_status(
-                    f"Batch encode {i}/{count}"
-                ),
+                lambda i=index, count=total: self._set_status(f"Batch encode {i}/{count}"),
             )
 
-        def on_finished(error: Exception | None) -> None:
-            self.root.after(0, self.status.stop)
-            if error is None:
-                self.root.after(
-                    0, lambda: self._set_status("Batch encode complete")
-                )
-                self.root.after(
-                    0,
-                    lambda: self._add_history(
-                        "Batch encode", "Success", f"{len(source_files)} files"
-                    ),
-                )
-                return
-            error_message = str(error)
-            self.root.after(0, lambda: self._set_status("Batch encode failed"))
-            self.root.after(
-                0,
-                lambda e=error_message: self._add_history(
-                    "Batch encode", "Failed", e[:200]
-                ),
-            )
-            self.root.after(
-                0,
-                lambda e=error_message: messagebox.showerror("Error", e),
-            )
-
-        def task():
-            self.root.after(0, self.status.start)
-            self.root.after(0, lambda: self._set_status("Batch encode in progress"))
-            run_batch_commands(
+        def work() -> Exception | None:
+            return run_batch_commands(
                 commands,
                 credential_inputs=credential_inputs,
+                runner=job.run,
                 on_progress=on_progress,
-                on_finished=on_finished,
+                on_finished=lambda _error: None,
                 destinations=destinations,
             )
 
-        threading.Thread(target=task, daemon=True).start()
+        def done(error: Exception | None, crash: Exception | None) -> None:
+            self._finish_job()
+            error = error or crash
+            if isinstance(error, JobCancelled) and len(completed) < len(destinations):
+                destinations[len(completed)].unlink(missing_ok=True)
+            if error is None:
+                self._set_status("Batch encode complete")
+                self._add_history("Batch encode", "Success", f"{len(source_files)} files")
+            elif isinstance(error, JobCancelled):
+                self._report_cancel("Batch encode")
+            else:
+                self._set_status("Batch encode failed")
+                self._add_history("Batch encode", "Failed", str(error)[-200:])
+                messagebox.showerror("Error", str(error))
+
+        self._background(work, done)
 
     def _batch_decode_images(
         self,
@@ -319,7 +314,7 @@ class BatchMixin:
         if not output_dir:
             messagebox.showerror("Error", "Select an output folder.")
             return
-        if method in ("lsb-prng", "lsb-match-prng") and not prng_key:
+        if method in KEYED_METHODS and not prng_key:
             messagebox.showerror(
                 "Error", "PRNG key is required for the selected method."
             )
@@ -334,6 +329,7 @@ class BatchMixin:
             messagebox.showerror("Error", str(exc))
             return
 
+        scratch = Path(tempfile.mkdtemp(prefix="stego-batch-"))
         commands = []
         credential_inputs = []
         for source, destination in zip(source_files, destinations):
@@ -343,8 +339,9 @@ class BatchMixin:
                 source,
                 "--out",
                 str(destination),
-                "--method",
-                method,
+                *method_arguments(method),
+                "--metadata-out",
+                str(scratch / f"{len(commands)}.json"),
             )
             command, credential_input = build_secret_command(
                 command, password=password, prng_key=prng_key
@@ -352,49 +349,43 @@ class BatchMixin:
             commands.append(command)
             credential_inputs.append(credential_input)
 
+        job = self._start_job("Batch decode")
+        if job is None:
+            return
+        completed: list[int] = []
+
         def on_progress(index: int, total: int) -> None:
+            completed.append(index)
             self.root.after(
                 0,
-                lambda i=index, count=total: self._set_status(
-                    f"Batch decode {i}/{count}"
-                ),
+                lambda i=index, count=total: self._set_status(f"Batch decode {i}/{count}"),
             )
 
-        def on_finished(error: Exception | None) -> None:
-            self.root.after(0, self.status.stop)
-            if error is None:
-                self.root.after(
-                    0, lambda: self._set_status("Batch decode complete")
-                )
-                self.root.after(
-                    0,
-                    lambda: self._add_history(
-                        "Batch decode", "Success", f"{len(source_files)} files"
-                    ),
-                )
-                return
-            error_message = str(error)
-            self.root.after(0, lambda: self._set_status("Batch decode failed"))
-            self.root.after(
-                0,
-                lambda e=error_message: self._add_history(
-                    "Batch decode", "Failed", e[:200]
-                ),
-            )
-            self.root.after(
-                0,
-                lambda e=error_message: messagebox.showerror("Error", e),
-            )
-
-        def task():
-            self.root.after(0, self.status.start)
-            self.root.after(0, lambda: self._set_status("Batch decode in progress"))
-            run_batch_commands(
+        def work() -> Exception | None:
+            return run_batch_commands(
                 commands,
                 credential_inputs=credential_inputs,
+                runner=job.run,
                 on_progress=on_progress,
-                on_finished=on_finished,
+                on_finished=lambda _error: None,
                 destinations=destinations,
             )
 
-        threading.Thread(target=task, daemon=True).start()
+        def done(error: Exception | None, crash: Exception | None) -> None:
+            self._finish_job()
+            error = error or crash
+            if isinstance(error, JobCancelled) and len(completed) < len(destinations):
+                destinations[len(completed)].unlink(missing_ok=True)
+            apply_stored_suffixes(destinations[: len(completed)], scratch)
+            shutil.rmtree(scratch, ignore_errors=True)
+            if error is None:
+                self._set_status("Batch decode complete")
+                self._add_history("Batch decode", "Success", f"{len(source_files)} files")
+            elif isinstance(error, JobCancelled):
+                self._report_cancel("Batch decode")
+            else:
+                self._set_status("Batch decode failed")
+                self._add_history("Batch decode", "Failed", str(error)[-200:])
+                messagebox.showerror("Error", str(error))
+
+        self._background(work, done)

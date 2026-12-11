@@ -17,6 +17,7 @@ from stego import (
     DEFAULT_SALT_LEN,
     derive_key,
 )
+from stego.core import LEGACY_PBKDF2_ITERATIONS, PBKDF2_ITERATIONS
 
 
 def load_encrypted_vault(path: str | Path, master_password: str) -> dict[str, str]:
@@ -28,7 +29,10 @@ def load_encrypted_vault(path: str | Path, master_password: str) -> dict[str, st
     salt = base64.b64decode(data["salt"])
     nonce = base64.b64decode(data["nonce"])
     ciphertext = base64.b64decode(data["ciphertext"])
-    key = derive_key(master_password, salt)
+    iterations = data.get("iterations", LEGACY_PBKDF2_ITERATIONS)
+    if not isinstance(iterations, int) or not 1 <= iterations <= 10_000_000:
+        raise ValueError("Vault has an invalid iteration count")
+    key = derive_key(master_password, salt, iterations)
     plaintext = AESGCM(key).decrypt(nonce, ciphertext, b"vault")
     payload = json.loads(plaintext.decode("utf-8"))
     if not isinstance(payload, dict) or not all(
@@ -80,11 +84,12 @@ def _write_encrypted_vault(
 ) -> None:
     salt = os.urandom(DEFAULT_SALT_LEN)
     nonce = os.urandom(DEFAULT_NONCE_LEN)
-    key = derive_key(master_password, salt)
+    key = derive_key(master_password, salt, PBKDF2_ITERATIONS)
     ciphertext = AESGCM(key).encrypt(
         nonce, json.dumps(payload, ensure_ascii=False).encode("utf-8"), b"vault"
     )
     data = {
+        "iterations": PBKDF2_ITERATIONS,
         "salt": base64.b64encode(salt).decode("ascii"),
         "nonce": base64.b64encode(nonce).decode("ascii"),
         "ciphertext": base64.b64encode(ciphertext).decode("ascii"),

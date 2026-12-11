@@ -6,24 +6,22 @@ import json
 import os
 import subprocess
 import sys
-from pathlib import Path
 import tkinter as tk
+from pathlib import Path
 from tkinter import filedialog, ttk
-
-
 
 from gui import branding, theme
 from gui.constants import (
-    IMAGE_FILE_EXTENSIONS,
     AUDIO_FILE_EXTENSIONS,
-    VIDEO_FILE_EXTENSIONS,
+    IMAGE_FILE_EXTENSIONS,
     SUPPORTED_FILE_EXTENSIONS,
+    VIDEO_FILE_EXTENSIONS,
 )
 from gui.services import (
-    get_quick_help_text,
-    _tk_file_patterns,
-    _select_carrier_for_path,
     _dialog_background,
+    _select_carrier_for_path,
+    _tk_file_patterns,
+    get_quick_help_text,
 )
 from gui.widgets import (
     BUTTON_WIDTH,
@@ -38,6 +36,8 @@ try:
     from tkinterdnd2 import DND_FILES
 except Exception:
     DND_FILES = None
+
+
 
 
 class ShellMixin:
@@ -111,31 +111,23 @@ class ShellMixin:
         self.banner = theme.BrandBanner(header, self._logo_image)
         self.banner.pack(side=tk.TOP, fill=tk.X)
 
-        # Quick action toolbar
-        title_frame = ttk.Frame(header)
-        title_frame.pack(side=tk.TOP, fill=tk.X, pady=(PADDING_SMALL, 0))
-        toolbar = ttk.Frame(title_frame)
-        toolbar.pack(side=tk.LEFT)
-        ttk.Button(toolbar, text="Open…", width=8, command=self._quick_open).pack(
+        # One row: quick actions followed by recent files
+        toolbar_row = ttk.Frame(header)
+        toolbar_row.pack(side=tk.TOP, fill=tk.X, pady=(4, 0))
+        ttk.Button(toolbar_row, text="Open…", command=self._quick_open).pack(
             side=tk.LEFT, padx=2
         )
-        ttk.Button(
-            toolbar, text="Settings…", width=9, command=self._show_settings
-        ).pack(side=tk.LEFT, padx=2)
+        ttk.Button(toolbar_row, text="Settings…", command=self._show_settings).pack(
+            side=tk.LEFT, padx=2
+        )
         ttk.Checkbutton(
-            toolbar,
+            toolbar_row,
             text="Show Preview",
             variable=self.preview_visible,
             command=self._toggle_preview,
         ).pack(side=tk.LEFT, padx=PADDING_SMALL)
-
-        ttk.Separator(header, orient=tk.HORIZONTAL).pack(
-            fill=tk.X, pady=(PADDING_SMALL, 0)
-        )
-
-        # Recent files bar
-        self.recent_bar = ttk.Frame(header)
-        self.recent_bar.pack(side=tk.TOP, fill=tk.X, pady=(4, 0))
+        self.recent_bar = ttk.Frame(toolbar_row)
+        self.recent_bar.pack(side=tk.LEFT, padx=(PADDING_MEDIUM, 0))
         self._update_recent_files_ui()
 
         # Main content area
@@ -144,7 +136,7 @@ class ShellMixin:
             fill=tk.BOTH, expand=True, padx=PADDING_SMALL, pady=PADDING_SMALL
         )
         content.columnconfigure(0, weight=1)
-        content.columnconfigure(1, minsize=340)
+        content.columnconfigure(1, minsize=300)
         content.rowconfigure(0, weight=1)
 
         main_center = ttk.Frame(content)
@@ -173,8 +165,10 @@ class ShellMixin:
             fill=tk.BOTH, expand=True, padx=PADDING_SMALL, pady=PADDING_SMALL
         )
 
+        self.preview_boxes: dict[str, ttk.Labelframe] = {}
         image_box = ttk.Labelframe(preview_scroll, text="Image")
         image_box.pack(fill=tk.X, pady=(0, PADDING_SMALL))
+        self.preview_boxes["image"] = image_box
         self.preview_image = ttk.Label(
             image_box, text="No image selected", anchor=tk.CENTER
         )
@@ -192,6 +186,7 @@ class ShellMixin:
 
         audio_box = ttk.Labelframe(preview_scroll, text="Audio")
         audio_box.pack(fill=tk.X, pady=(0, PADDING_SMALL))
+        self.preview_boxes["audio"] = audio_box
         self.preview_audio = ttk.Label(
             audio_box, text="No audio selected", wraplength=300, justify=tk.LEFT
         )
@@ -199,6 +194,7 @@ class ShellMixin:
 
         video_box = ttk.Labelframe(preview_scroll, text="Video")
         video_box.pack(fill=tk.X, pady=(0, PADDING_SMALL))
+        self.preview_boxes["video"] = video_box
         self.preview_video = ttk.Label(
             video_box, text="No video selected", anchor=tk.CENTER
         )
@@ -208,6 +204,7 @@ class ShellMixin:
 
         pdf_box = ttk.Labelframe(preview_scroll, text="PDF")
         pdf_box.pack(fill=tk.X, pady=(0, PADDING_SMALL))
+        self.preview_boxes["pdf"] = pdf_box
         self.preview_pdf = ttk.Label(
             pdf_box, text="No PDF selected", wraplength=300, justify=tk.LEFT
         )
@@ -218,7 +215,7 @@ class ShellMixin:
             "Hide Data": ttk.Frame(self.root),
             "Reveal Data": ttk.Frame(self.root),
             "Advanced": ttk.Frame(self.root),
-            "Batch Operations": theme.ScrollFrame(self.root),
+            "Batch Operations": ttk.Frame(self.root),
             "Analysis & Tools": ttk.Frame(self.root),
             "History": ttk.Frame(self.root),
         }
@@ -242,13 +239,17 @@ class ShellMixin:
         self._build_hide_data_tab(self.tabs["Hide Data"])
         self._build_reveal_data_tab(self.tabs["Reveal Data"])
         self._build_advanced_tab(self.tabs["Advanced"])
-        self._build_batch_tab(self.tabs["Batch Operations"].interior)
+        self._build_batch_tab(self.tabs["Batch Operations"])
         self._build_tools_tab(self.tabs["Analysis & Tools"])
         self._build_history_tab(self.tabs["History"])
 
         self.status = StatusBar(self.root)
         # Pack before the expanding content so it is never clipped
         self.status.pack(side=tk.BOTTOM, fill=tk.X, before=content)
+
+        self.root.bind_all("<<NotebookTabChanged>>", self._on_tab_changed, add="+")
+        self.root.bind("<Configure>", self._on_resize, add="+")
+        self._on_tab_changed()
 
     def _setup_keyboard_shortcuts(self) -> None:
         """Setup keyboard shortcuts (Command on macOS, Control elsewhere)."""
@@ -416,12 +417,47 @@ class ShellMixin:
 
     def _toggle_preview(self) -> None:
         """Toggle preview panel visibility."""
-        if self.preview_visible.get():
+        self._layout_preview()
+        self.root.update_idletasks()
+
+    def _current_preview_kind(self) -> str | None:
+        """Which preview suits the visible tab, if any."""
+        outer = self.notebook.tab(self.notebook.select(), "text")
+        if outer == "Advanced":
+            return "video"
+        if outer == "Batch Operations":
+            return "image"
+        if outer not in ("Hide Data", "Reveal Data"):
+            return None
+        for child in self.tabs[outer].winfo_children():
+            if isinstance(child, ttk.Notebook) and child.select():
+                label = child.tab(child.select(), "text")
+                return {"Images": "image"}.get(label, label.lower())
+        return None
+
+    def _on_tab_changed(self, _event=None) -> None:
+        if not getattr(self, "preview_boxes", None) or not self.notebook.select():
+            return
+        self._preview_kind = self._current_preview_kind()
+        for kind, box in self.preview_boxes.items():
+            if kind == self._preview_kind:
+                box.pack(fill=tk.X, pady=(0, PADDING_SMALL))
+            else:
+                box.pack_forget()
+        self._layout_preview()
+
+    def _on_resize(self, event) -> None:
+        if event.widget is self.root:
+            self._layout_preview()
+
+    def _layout_preview(self) -> None:
+        """Show the panel only when wanted, relevant and there is room."""
+        width = self.root.winfo_width()
+        roomy = width <= 1 or width >= 1100
+        if self.preview_visible.get() and self._preview_kind and roomy:
             self.preview_frame.grid()
-            self.root.update_idletasks()  # Force layout update
         else:
             self.preview_frame.grid_remove()
-            self.root.update_idletasks()  # Force layout update
 
     def _quick_open(self) -> None:
         """Quick file open dialog."""
@@ -488,6 +524,8 @@ class ShellMixin:
 
     def _on_close(self) -> None:
         """Handle window close event."""
+        if self._job is not None:
+            self._job.cancel()
         self._save_preferences()
         self.root.destroy()
 

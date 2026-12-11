@@ -13,6 +13,11 @@ import imageio.v2 as imageio
 from mutagen import File as MutagenFile
 from PIL import Image, ImageChops, ImageStat
 
+from gui.constants import (
+    AUDIO_FILE_EXTENSIONS,
+    IMAGE_FILE_EXTENSIONS,
+    VIDEO_FILE_EXTENSIONS,
+)
 from stego import (
     DEFAULT_NONCE_LEN,
     DEFAULT_SALT_LEN,
@@ -22,11 +27,7 @@ from stego import (
 )
 from stego.core import MAX_DECOMPRESSED_PAYLOAD_BYTES
 from stego.detect import lsb_pair_chi_square
-from gui.constants import (
-    IMAGE_FILE_EXTENSIONS,
-    AUDIO_FILE_EXTENSIONS,
-    VIDEO_FILE_EXTENSIONS,
-)
+from stego.secure import OVERHEAD_BYTES as SECURE_OVERHEAD_BYTES
 
 
 def compute_psnr(img_a: Image.Image, img_b: Image.Image) -> float:
@@ -61,7 +62,8 @@ Workflow:
 Tips:
 - Use PNG format for image output to preserve pixel data
 - Enable encryption for sensitive data
-- PRNG methods randomize pixel selection and require a key
+- With a password, Automatic scatters the data and writes no readable header
+- The keyed scattered methods need the same key to decode
 - Check capacity before embedding large files
 """
 
@@ -130,6 +132,30 @@ class ImageCapacityRequest:
     compress: bool
     comment: str | None
     expires: str | None
+    method: str = "lsb"
+
+    @property
+    def secure(self) -> bool:
+        return self.method == "lsb-secure" or (
+            self.method == "auto" and bool(self.password)
+        )
+
+
+class CapacityMessage(str):
+    """The status line, carrying the numbers behind the usage bar."""
+
+    ratio: float
+    fits: bool
+
+    def __new__(cls, text: str, estimate: ImageCapacityEstimate) -> "CapacityMessage":
+        message = super().__new__(cls, text)
+        message.ratio = (
+            estimate.required_bytes / estimate.available_bytes
+            if estimate.available_bytes
+            else 1.0
+        )
+        message.fits = estimate.fits
+        return message
 
 
 def estimate_image_capacity(
@@ -156,6 +182,21 @@ def estimate_image_capacity(
         available_bytes=available_bytes,
         required_bytes=required_bytes,
         fits=required_bytes <= available_bytes,
+    )
+
+
+def _secure_estimate(
+    estimate: ImageCapacityEstimate, encrypted: bool
+) -> ImageCapacityEstimate:
+    """Convert a sequential-envelope size to the lsb-secure layout."""
+    sequential_overhead = 12 + (
+        DEFAULT_SALT_LEN + DEFAULT_NONCE_LEN + 16 if encrypted else 0
+    )
+    required = estimate.required_bytes - sequential_overhead + SECURE_OVERHEAD_BYTES
+    return ImageCapacityEstimate(
+        available_bytes=estimate.available_bytes,
+        required_bytes=required,
+        fits=required <= estimate.available_bytes,
     )
 
 
@@ -222,12 +263,15 @@ def estimate_image_capacity_message(request: ImageCapacityRequest) -> str:
                 comment=request.comment,
                 expires=request.expires,
             )
+    if request.secure:
+        estimate = _secure_estimate(estimate, bool(request.password))
     status = "fits" if estimate.fits else "exceeds capacity"
-    return (
+    return CapacityMessage(
         "Estimated encoded envelope: "
         f"{format_capacity_bytes(estimate.required_bytes)} / "
         "RGB LSB capacity: "
-        f"{format_capacity_bytes(estimate.available_bytes)} ({status})"
+        f"{format_capacity_bytes(estimate.available_bytes)} ({status})",
+        estimate,
     )
 
 
@@ -316,6 +360,27 @@ class AsyncImageCapacityEstimator:
             self._start_worker(*pending)
         elif self._active_worker:
             self._poll_after_id = self.root.after(25, self._poll_results)
+
+
+def window_size(screen_width: int, screen_height: int) -> tuple[int, int, int, int]:
+    """Default and minimum window size that fit on the screen with its panels."""
+    width = max(640, min(1280, screen_width - 40))
+    height = max(480, min(860, screen_height - 90))
+    return width, height, min(900, width), min(560, height)
+
+
+def clamp_geometry(geometry: str, screen_width: int, screen_height: int) -> str:
+    """Keep a saved ``WxH+X+Y`` window inside the current screen."""
+    size, plus, position = geometry.partition("+")
+    width, height = (int(part) for part in size.split("x"))
+    width = min(width, screen_width)
+    height = min(height, max(480, screen_height - 60))
+    if not plus:
+        return f"{width}x{height}"
+    x, y = (int(part) for part in position.split("+"))
+    x = max(0, min(x, screen_width - width))
+    y = max(0, min(y, screen_height - height))
+    return f"{width}x{height}+{x}+{y}"
 
 
 def format_capacity_bytes(value: int) -> str:

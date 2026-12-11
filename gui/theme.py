@@ -235,10 +235,13 @@ def recolor_classic_widgets(widget: tk.Misc, p: Palette | None = None) -> None:
         recolor_classic_widgets(child, p)
 
 
+TAGLINE = "Hide data in images and video frames; store it in media and PDF metadata"
+
+
 class BrandBanner(tk.Canvas):
     """Gradient header carrying the logo, product name and tagline."""
 
-    def __init__(self, parent: tk.Misc, logo: Any | None, height: int = 84):
+    def __init__(self, parent: tk.Misc, logo: Any | None, height: int = 48):
         super().__init__(
             parent, height=height, highlightthickness=0, bd=0, bg=CURRENT.banner_from
         )
@@ -273,22 +276,18 @@ class BrandBanner(tk.Canvas):
             self.create_image(x, (height - 3) // 2, image=self._logo, anchor="w")
             x += self._logo.width() + 16
         title = tkfont.nametofont("TkDefaultFont").copy()
-        title.configure(size=title.cget("size") + 7, weight="bold")
+        title.configure(size=title.cget("size") + 3, weight="bold")
         sub = tkfont.nametofont("TkDefaultFont").copy()
         sub.configure(size=max(9, sub.cget("size") - 1))
         self._fonts = (title, sub)
-        self.create_text(
-            x,
-            height // 2 - 13,
-            text=branding.APP_NAME,
-            fill="#FFFFFF",
-            font=title,
-            anchor="w",
+        middle = (height - 3) // 2
+        name = self.create_text(
+            x, middle, text=branding.APP_NAME, fill="#FFFFFF", font=title, anchor="w"
         )
         self.create_text(
-            x,
-            height // 2 + 15,
-            text="Hide and reveal data in images, video frames and documents",
+            self.bbox(name)[2] + 16,
+            middle,
+            text=TAGLINE,
             fill=p.gold if p.name == "dark" else "#FFD98A",
             font=sub,
             anchor="w",
