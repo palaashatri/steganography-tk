@@ -532,21 +532,25 @@ def embed_data_in_video_frame(
             method=method,
         )
         payload = read_payload(message, in_file, max_bytes=payload_limit)
-        # Embed once up front so capacity and key errors surface before rewriting.
-        stego_frame = np.asarray(
-            encode_into_image(
-                selected_image,
-                payload,
-                method=method,
-                password=password,
-                prng_key=prng_key,
-                compress=compress,
-                comment=comment,
-                expires=expires,
-                filename=filename,
-                flags=FLAG_PAYLOAD_TEXT,
+
+        def embed(frame_image: Image.Image) -> np.ndarray:
+            return np.asarray(
+                encode_into_image(
+                    frame_image,
+                    payload,
+                    method=method,
+                    password=password,
+                    prng_key=prng_key,
+                    compress=compress,
+                    comment=comment,
+                    expires=expires,
+                    filename=filename,
+                    flags=FLAG_PAYLOAD_TEXT,
+                )
             )
-        )
+
+        # Try once so capacity and key errors surface before rewriting the video.
+        embed(selected_image)
         fps = meta.get("fps") or 24
     finally:
         probe.close()
@@ -581,7 +585,9 @@ def embed_data_in_video_frame(
             try:
                 for idx, frame in enumerate(reader):
                     if idx == frame_index:
-                        frame = stego_frame
+                        # Embed in the frame being rewritten, not the probed one:
+                        # seeking and sequential reads can disagree.
+                        frame = embed(Image.fromarray(frame).convert("RGB"))
                     else:
                         frame = np.asarray(Image.fromarray(frame).convert("RGB"))
                     writer.append_data(frame)

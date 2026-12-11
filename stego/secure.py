@@ -19,7 +19,6 @@ because the salt is.
 from __future__ import annotations
 
 import os
-from array import array
 
 import numpy as np
 from cryptography.exceptions import InvalidTag
@@ -35,7 +34,6 @@ from .core import (
     _prepare_plaintext,
     derive_key,
     open_plaintext,
-    prng_index_array,
     validate_expiry,
     write_lsbs,
 )
@@ -60,26 +58,6 @@ def capacity_bytes(image: Image.Image) -> int:
     )
 
 
-class _KeyStream:
-    """``getrandbits`` for up to 32 bits, drawn from AES-CTR."""
-
-    def __init__(self, key: bytes):
-        self._encryptor = Cipher(algorithms.AES(key), modes.CTR(bytes(16))).encryptor()
-        self._words = array("I")
-        self._next = 0
-
-    def getrandbits(self, bits: int) -> int:
-        if not 0 < bits <= 32:
-            raise ValueError("Carrier is too large for the secure method")
-        if self._next == len(self._words):
-            block = self._encryptor.update(bytes(1 << 16))
-            self._words = np.frombuffer(block, dtype="<u4").tolist()
-            self._next = 0
-        word = self._words[self._next]
-        self._next += 1
-        return word >> (32 - bits)
-
-
 def _derive(password: str, salt: bytes) -> tuple[AESGCM, bytes, bytes, bytes]:
     master = derive_key(password, salt, PBKDF2_ITERATIONS)
     material = HKDFExpand(
@@ -93,9 +71,36 @@ def _derive(password: str, salt: bytes) -> tuple[AESGCM, bytes, bytes, bytes]:
     )
 
 
+_WORDS_PER_BLOCK = 1 << 18
+
+
 def _positions(channel_count: int, stream_key: bytes, count: int) -> np.ndarray:
+    """First ``count`` distinct positions drawn from the AES-CTR stream.
+
+    Each 32-bit word below the largest multiple of the range gives a candidate
+    (rejection sampling, so there is no modulo bias); repeats are skipped. The
+    order does not depend on ``count``, so a decoder can read the header first.
+    """
     usable = channel_count - _SALT_BITS
-    return prng_index_array(usable, _KeyStream(stream_key), count) + _SALT_BITS
+    if not 0 <= count <= usable < 1 << 32:
+        raise ValueError("Carrier size is not supported by the secure method")
+    limit = (1 << 32) - (1 << 32) % usable
+    encryptor = Cipher(algorithms.AES(stream_key), modes.CTR(bytes(16))).encryptor()
+    seen = np.zeros(usable, dtype=bool)
+    positions = np.empty(count, dtype=np.int64)
+    filled = 0
+    while filled < count:
+        block = encryptor.update(bytes(4 * _WORDS_PER_BLOCK))
+        words = np.frombuffer(block, dtype="<u4").astype(np.int64)
+        found = words[words < limit] % usable
+        found = found[~seen[found]]
+        _, first = np.unique(found, return_index=True)
+        found = found[np.sort(first)]
+        seen[found] = True
+        take = min(found.size, count - filled)
+        positions[filled : filled + take] = found[:take]
+        filled += take
+    return positions + _SALT_BITS
 
 
 def embed(

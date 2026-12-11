@@ -17,7 +17,7 @@ from stego.image import (
 )
 
 
-STREAM_DIGEST = "4cb192dcb92d89edc0baa1bc54cbaaada6e3cb8a67787f20a95d624a716e8741"
+POSITIONS_DIGEST = "294564a98412b9382e999d477e93cd30d3b3d4d45a63d3ab52a4a757ebd4a21d"
 
 
 def noise(width=96, height=64, seed=3):
@@ -125,12 +125,16 @@ def test_secure_capacity_is_exact():
 
 
 def test_secure_format_is_stable():
-    """Positions and keys must not drift between releases."""
-    stream = secure._KeyStream(bytes(range(32)))
-    digest = hashlib.sha256(
-        b"".join(stream.getrandbits(29).to_bytes(4, "big") for _ in range(20000))
-    ).hexdigest()
-    assert digest == STREAM_DIGEST
+    """Positions must not drift between releases."""
+    positions = secure._positions(100_000, bytes(range(32)), 20_000)
+    digest = hashlib.sha256(positions.astype("<i8").tobytes()).hexdigest()
+    assert digest == POSITIONS_DIGEST
+
+
+def test_secure_positions_are_distinct_and_prefix_stable():
+    everything = secure._positions(5000, bytes(32), 5000 - 128)
+    assert sorted(everything) == list(range(128, 5000))
+    assert (secure._positions(5000, bytes(32), 176) == everything[:176]).all()
 
 
 def test_cli_with_password_defaults_to_secure_and_detects_it(temp_dir):
