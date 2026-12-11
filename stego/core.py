@@ -11,13 +11,14 @@ import base64
 import binascii
 from array import array
 from typing import Iterator, List, Sequence
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timezone
 from dataclasses import dataclass
 
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
+import numpy as np
 from PIL import Image
 
 # Constants
@@ -25,6 +26,24 @@ MAGIC = b"STG1"
 LEGACY_VERSION = 1
 VERSION = 2
 STREAMING_PRNG_VERSION = 3
+# Encrypted envelopes written since the iteration count was raised. They have the
+# same layout as versions 2 and 3; only the key derivation cost differs.
+ENCRYPTED_VERSION = 5
+ENCRYPTED_STREAMING_VERSION = 6
+_ENCRYPTED_VERSION_FOR_LAYOUT = {
+    VERSION: ENCRYPTED_VERSION,
+    STREAMING_PRNG_VERSION: ENCRYPTED_STREAMING_VERSION,
+}
+_LAYOUT_FOR_ENCRYPTED_VERSION = {
+    encrypted: layout for layout, encrypted in _ENCRYPTED_VERSION_FOR_LAYOUT.items()
+}
+SUPPORTED_VERSIONS = (
+    LEGACY_VERSION,
+    VERSION,
+    STREAMING_PRNG_VERSION,
+    ENCRYPTED_VERSION,
+    ENCRYPTED_STREAMING_VERSION,
+)
 FLAG_ENCRYPTED = 0b0000_0001
 FLAG_PRNG = 0b0000_0010
 FLAG_LSB_MATCH = 0b0000_0100
@@ -44,7 +63,8 @@ FFMPEG_VIDEO_EXTS = {".mkv", ".avi", ".webm"}
 
 DEFAULT_SALT_LEN = 16
 DEFAULT_NONCE_LEN = 12
-PBKDF2_ITERATIONS = 200_000
+PBKDF2_ITERATIONS = 600_000
+LEGACY_PBKDF2_ITERATIONS = 200_000  # versions 1-3 and old key vaults
 KEY_LEN = 32  # AES-256
 MAX_METADATA_STEGO_BYTES = 1_000_000
 MAX_DECOMPRESSED_PAYLOAD_BYTES = 64 * 1024 * 1024
@@ -80,6 +100,11 @@ class StegoHeader:
     payload_len: int
     version: int = VERSION
 
+    @property
+    def layout(self) -> int:
+        """The envelope layout, independent of the key derivation cost."""
+        return _LAYOUT_FOR_ENCRYPTED_VERSION.get(self.version, self.version)
+
     def to_bytes(self) -> bytes:
         salt_len = len(self.salt)
         nonce_len = len(self.nonce)
@@ -104,11 +129,9 @@ def parse_header(raw: bytes) -> StegoHeader:
         raise ValueError("Magic bytes mismatch; not a supported stego image")
 
     version = raw[4]
-    if version not in (LEGACY_VERSION, VERSION, STREAMING_PRNG_VERSION):
-        raise ValueError(
-            f"Unsupported version {version}; expected {LEGACY_VERSION}, {VERSION}, "
-            f"or {STREAMING_PRNG_VERSION}"
-        )
+    if version not in SUPPORTED_VERSIONS:
+        supported = ", ".join(str(value) for value in SUPPORTED_VERSIONS)
+        raise ValueError(f"Unsupported version {version}; expected one of {supported}")
 
     flags = raw[5]
     salt_len = raw[6]
@@ -121,7 +144,9 @@ def parse_header(raw: bytes) -> StegoHeader:
 
     salt = raw[12 : 12 + salt_len]
     nonce = raw[12 + salt_len : 12 + salt_len + nonce_len]
-    if flags & FLAG_ENCRYPTED and version >= VERSION:
+    if version in _LAYOUT_FOR_ENCRYPTED_VERSION and not flags & FLAG_ENCRYPTED:
+        raise ValueError(f"Version {version} headers must be encrypted")
+    if flags & FLAG_ENCRYPTED and version != LEGACY_VERSION:
         if salt_len != DEFAULT_SALT_LEN or nonce_len != DEFAULT_NONCE_LEN:
             raise ValueError(
                 "Version 2 encrypted headers require a 16-byte salt and 12-byte nonce"
@@ -133,12 +158,21 @@ def parse_header(raw: bytes) -> StegoHeader:
     )
 
 
-def derive_key(password: str, salt: bytes) -> bytes:
+def kdf_iterations(version: int) -> int:
+    """Return the PBKDF2 cost used by an encrypted envelope version."""
+    if version in _LAYOUT_FOR_ENCRYPTED_VERSION:
+        return PBKDF2_ITERATIONS
+    return LEGACY_PBKDF2_ITERATIONS
+
+
+def derive_key(
+    password: str, salt: bytes, iterations: int = PBKDF2_ITERATIONS
+) -> bytes:
     kdf = PBKDF2HMAC(
         algorithm=hashes.SHA256(),
         length=KEY_LEN,
         salt=salt,
-        iterations=PBKDF2_ITERATIONS,
+        iterations=iterations,
     )
     return kdf.derive(password.encode("utf-8"))
 
@@ -194,30 +228,65 @@ def _iter_bytes_bits(data: bytes) -> Iterator[int]:
             yield (byte >> shift) & 1
 
 
-def embed_bytes_lsb(base_image: Image.Image, data: bytes) -> Image.Image:
-    """Embed bytes directly without materializing a Python integer per bit."""
-    image = base_image if base_image.mode == "RGB" else base_image.convert("RGB")
-    bit_count = len(data) * 8
+def _check_bit_capacity(image: Image.Image, bit_count: int) -> int:
     channel_count = image.width * image.height * 3
     if bit_count > channel_count:
         raise ValueError(
             f"Payload too large: need {bit_count} bits but image only has "
             f"{channel_count} LSBs"
         )
+    return channel_count
 
-    result = image.copy()
-    pixels = result.load()
-    for bit_index, bit in enumerate(_iter_bytes_bits(data)):
-        pixel_index, channel_index = divmod(bit_index, 3)
-        x = pixel_index % image.width
-        y = pixel_index // image.width
-        pixel = pixels[x, y]
-        value = pixel[channel_index]
-        if (value & 1) != bit:
-            channels = list(pixel)
-            channels[channel_index] = value ^ 1 if value != 0 else 1
-            pixels[x, y] = tuple(channels)
-    return result
+
+def _channel_array(image: Image.Image) -> np.ndarray:
+    """Return a writable flat uint8 copy of an RGB image's channels."""
+    return np.frombuffer(bytearray(image.tobytes()), dtype=np.uint8)
+
+
+def _image_from_channels(channels: np.ndarray, size: tuple[int, int]) -> Image.Image:
+    return Image.frombytes("RGB", size, channels.tobytes())
+
+
+def write_lsbs(
+    channels: np.ndarray,
+    positions: np.ndarray | slice,
+    bits: np.ndarray,
+    adjustment_rng: random.Random | None = None,
+) -> None:
+    """Set the least significant bits at ``positions``.
+
+    Without ``adjustment_rng`` the bit is replaced. With it, a mismatched value
+    moves by plus or minus one (LSB matching), drawing one number per interior
+    value in payload order so that output matches earlier releases.
+    """
+    values = channels[positions]
+    mismatched = np.nonzero((values & 1) != bits)[0]
+    old = values[mismatched]
+    if adjustment_rng is None:
+        new = old ^ 1
+    else:
+        new = old.copy()
+        new[old == 0] = 1
+        new[old == 255] = 254
+        interior = np.nonzero((old != 0) & (old != 255))[0]
+        draw = adjustment_rng.random
+        up = np.fromiter(
+            (draw() < 0.5 for _ in range(interior.size)), bool, interior.size
+        )
+        new[interior] = np.where(up, old[interior] + 1, old[interior] - 1)
+    values[mismatched] = new
+    channels[positions] = values
+
+
+def embed_bytes_lsb(base_image: Image.Image, data: bytes) -> Image.Image:
+    """Embed bytes into sequential least significant bits."""
+    image = base_image if base_image.mode == "RGB" else base_image.convert("RGB")
+    bit_count = len(data) * 8
+    _check_bit_capacity(image, bit_count)
+    channels = _channel_array(image)
+    bits = np.unpackbits(np.frombuffer(data, dtype=np.uint8))
+    write_lsbs(channels, slice(0, bit_count), bits)
+    return _image_from_channels(channels, image.size)
 
 
 def _new_index_array(length: int) -> array:
@@ -228,9 +297,20 @@ def _new_index_array(length: int) -> array:
 
 
 def _permute_indices(length: int, rng: random.Random) -> array:
-    """Return the legacy shuffle order in compact native storage."""
+    """Return the legacy shuffle order in compact native storage.
+
+    This is ``random.shuffle`` written out. Python does not promise that
+    ``shuffle`` or ``randrange`` stay the same between versions, and existing
+    images depend on this order, so only ``getrandbits`` is used.
+    """
     idxs = _new_index_array(length)
-    rng.shuffle(idxs)
+    getrandbits = rng.getrandbits
+    for i in range(length - 1, 0, -1):
+        bits = (i + 1).bit_length()
+        j = getrandbits(bits)
+        while j > i:
+            j = getrandbits(bits)
+        idxs[i], idxs[j] = idxs[j], idxs[i]
     return idxs
 
 
@@ -245,10 +325,21 @@ def iter_prng_indices(
     if count < 0 or count > length:
         raise ValueError("Permutation prefix length is outside the permutation")
 
+    # Rejection sampling over getrandbits, matching what randrange produced for
+    # existing files without depending on its implementation (see above).
+    getrandbits = rng.getrandbits
+
+    def below(limit: int) -> int:
+        bits = limit.bit_length()
+        value = getrandbits(bits)
+        while value >= limit:
+            value = getrandbits(bits)
+        return value
+
     if count * 16 > length:
         indices = _new_index_array(length)
         for position in range(count):
-            selected = position + rng.randrange(length - position)
+            selected = position + below(length - position)
             indices[position], indices[selected] = indices[selected], indices[position]
             yield indices[position]
         return
@@ -256,7 +347,7 @@ def iter_prng_indices(
     substitutions: dict[int, int] = {}
     for position in range(count):
         remaining = length - position
-        selected_position = position + rng.randrange(remaining)
+        selected_position = position + below(remaining)
         selected_index = substitutions.get(selected_position, selected_position)
         if selected_position != position:
             current_index = substitutions.get(position, position)
@@ -271,11 +362,32 @@ def make_rng(key: str) -> random.Random:
     return random.Random(seed)
 
 
+def prng_index_array(length: int, rng: random.Random, count: int) -> np.ndarray:
+    """Materialise a streaming permutation prefix for vectorised access."""
+    return np.fromiter(iter_prng_indices(length, rng, count), np.int64, count)
+
+
 def _make_streaming_prng_rng(key: str, purpose: str) -> random.Random:
     """Use domain-separated deterministic streams for the v3 index permutation."""
     material = f"stego-image-v3\0{purpose}\0{key}".encode("utf-8")
     seed = int.from_bytes(hashlib.sha256(material).digest(), "big")
     return random.Random(seed)
+
+
+def _embed_streaming(
+    base_image: Image.Image, bits: np.ndarray, key: str, lsb_match: bool
+) -> Image.Image:
+    if not key:
+        raise ValueError("PRNG key required for PRNG methods")
+    image = base_image if base_image.mode == "RGB" else base_image.convert("RGB")
+    channel_count = _check_bit_capacity(image, bits.size)
+    positions = prng_index_array(
+        channel_count, _make_streaming_prng_rng(key, "indices"), bits.size
+    )
+    channels = _channel_array(image)
+    adjustment = _make_streaming_prng_rng(key, "lsb-match") if lsb_match else None
+    write_lsbs(channels, positions, bits, adjustment)
+    return _image_from_channels(channels, image.size)
 
 
 def embed_bits_prng_streaming(
@@ -285,42 +397,8 @@ def embed_bits_prng_streaming(
     lsb_match: bool = False,
 ) -> Image.Image:
     """Embed bits using a partial Fisher-Yates permutation and bounded state."""
-    if not key:
-        raise ValueError("PRNG key required for PRNG methods")
-    image = base_image if base_image.mode == "RGB" else base_image.convert("RGB")
-    channel_count = image.width * image.height * 3
-    if len(bits) > channel_count:
-        raise ValueError(
-            f"Payload too large: need {len(bits)} bits but image only has "
-            f"{channel_count} LSBs"
-        )
-
-    result = image.copy()
-    pixels = result.load()
-    index_rng = _make_streaming_prng_rng(key, "indices")
-    adjustment_rng = _make_streaming_prng_rng(key, "lsb-match")
-    indices = iter_prng_indices(channel_count, index_rng, count=len(bits))
-    for bit, index in zip(bits, indices):
-        pixel_index, channel_index = divmod(index, 3)
-        x = pixel_index % image.width
-        y = pixel_index // image.width
-        pixel = pixels[x, y]
-        value = pixel[channel_index]
-        if (value & 1) == (bit & 1):
-            continue
-        if lsb_match:
-            if value == 0:
-                updated = 1
-            elif value == 255:
-                updated = 254
-            else:
-                updated = value + (1 if adjustment_rng.random() < 0.5 else -1)
-        else:
-            updated = value ^ 1 if value != 0 else 1
-        channels = list(pixel)
-        channels[channel_index] = updated
-        pixels[x, y] = tuple(channels)
-    return result
+    array_bits = np.fromiter((bit & 1 for bit in bits), np.uint8, len(bits))
+    return _embed_streaming(base_image, array_bits, key, lsb_match)
 
 
 def embed_bytes_prng_streaming(
@@ -330,43 +408,8 @@ def embed_bytes_prng_streaming(
     lsb_match: bool = False,
 ) -> Image.Image:
     """Embed bytes with a partial Fisher-Yates permutation and bounded state."""
-    if not key:
-        raise ValueError("PRNG key required for PRNG methods")
-    image = base_image if base_image.mode == "RGB" else base_image.convert("RGB")
-    bit_count = len(data) * 8
-    channel_count = image.width * image.height * 3
-    if bit_count > channel_count:
-        raise ValueError(
-            f"Payload too large: need {bit_count} bits but image only has "
-            f"{channel_count} LSBs"
-        )
-
-    result = image.copy()
-    pixels = result.load()
-    index_rng = _make_streaming_prng_rng(key, "indices")
-    adjustment_rng = _make_streaming_prng_rng(key, "lsb-match")
-    indices = iter_prng_indices(channel_count, index_rng, count=bit_count)
-    for bit, index in zip(_iter_bytes_bits(data), indices):
-        pixel_index, channel_index = divmod(index, 3)
-        x = pixel_index % image.width
-        y = pixel_index // image.width
-        pixel = pixels[x, y]
-        value = pixel[channel_index]
-        if (value & 1) == bit:
-            continue
-        if lsb_match:
-            if value == 0:
-                updated = 1
-            elif value == 255:
-                updated = 254
-            else:
-                updated = value + (1 if adjustment_rng.random() < 0.5 else -1)
-        else:
-            updated = value ^ 1 if value != 0 else 1
-        channels = list(pixel)
-        channels[channel_index] = updated
-        pixels[x, y] = tuple(channels)
-    return result
+    bits = np.unpackbits(np.frombuffer(data, dtype=np.uint8))
+    return _embed_streaming(base_image, bits, key, lsb_match)
 
 
 def embed_bits_prng(
@@ -375,28 +418,19 @@ def embed_bits_prng(
     rng: random.Random,
     lsb_match: bool = False,
 ) -> Image.Image:
-    channels = flatten_channels(base_image)
-    if len(bits) > len(channels):
-        raise ValueError(
-            f"Payload too large: need {len(bits)} bits but image only has {len(channels)} LSBs"
-        )
-
-    updated = channels.copy()
-    indices = _permute_indices(len(channels), rng)
-    for i, bit in enumerate(bits):
-        idx = indices[i]
-        value = updated[idx]
-        if (value & 1) != bit:
-            if lsb_match:
-                if value == 0:
-                    updated[idx] = 1
-                elif value == 255:
-                    updated[idx] = 254
-                else:
-                    updated[idx] = value + (1 if rng.random() < 0.5 else -1)
-            else:
-                updated[idx] = value ^ 1 if value != 0 else 1
-    return rebuild_image(updated, base_image.size)
+    if base_image.mode != "RGB":
+        raise ValueError(f"Expected an RGB image, got {base_image.mode}")
+    channel_count = _check_bit_capacity(base_image, len(bits))
+    indices = _permute_indices(channel_count, rng)
+    positions = np.frombuffer(indices, dtype=indices.typecode)[: len(bits)]
+    channels = _channel_array(base_image)
+    write_lsbs(
+        channels,
+        positions.astype(np.int64),
+        np.asarray(bits, dtype=np.uint8),
+        rng if lsb_match else None,
+    )
+    return _image_from_channels(channels, base_image.size)
 
 
 def extract_bits(image: Image.Image, count: int) -> List[int]:
@@ -457,6 +491,30 @@ def extract_metadata(plaintext: bytes) -> tuple[dict | None, bytes]:
     return metadata, plaintext[4 + meta_len :]
 
 
+def _is_placeholder_expiry(expires: str) -> bool:
+    return expires.startswith("e.g.,") or expires.startswith("Optional")
+
+
+def _parse_expiry(expires: str) -> datetime:
+    """Parse an ISO value; a bare date stays valid through the end of that day."""
+    try:
+        return datetime.combine(date.fromisoformat(expires), time.max)
+    except ValueError:
+        return datetime.fromisoformat(expires)
+
+
+def validate_expiry(expires: str | None) -> None:
+    """Reject an expiry that decoding would silently ignore."""
+    if not expires or _is_placeholder_expiry(expires):
+        return
+    try:
+        _parse_expiry(expires)
+    except ValueError as exc:
+        raise ValueError(
+            f"Invalid expiry {expires!r}; use YYYY-MM-DD or an ISO date and time"
+        ) from exc
+
+
 def check_expiration(metadata: dict | None) -> None:
     if not metadata:
         return
@@ -467,11 +525,11 @@ def check_expiration(metadata: dict | None) -> None:
     # Skip invalid/placeholder expiration dates
     if not isinstance(expires, str):
         return
-    if expires.startswith("e.g.,") or expires.startswith("Optional"):
+    if _is_placeholder_expiry(expires):
         return
 
     try:
-        exp = datetime.fromisoformat(expires)
+        exp = _parse_expiry(expires)
     except ValueError:
         # Ignore invalid expiration formats instead of crashing
         # This allows decoding of data encoded with placeholder text
@@ -483,6 +541,40 @@ def check_expiration(metadata: dict | None) -> None:
         expired = datetime.now(timezone.utc) > exp.astimezone(timezone.utc)
     if expired:
         raise ValueError("Payload has expired")
+
+
+_UNSAFE_NAME_CHARS = set('<>:"/\\|?*')
+
+
+def safe_filename(name: object) -> str | None:
+    """Reduce an untrusted stored name to a plain file name, or reject it."""
+    if not isinstance(name, str):
+        return None
+    base = name.replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = "".join(
+        char for char in base if char.isprintable() and char not in _UNSAFE_NAME_CHARS
+    ).strip(" .")
+    if not cleaned:
+        return None
+    stem = cleaned.split(".", 1)[0].upper()
+    if stem in {"CON", "PRN", "AUX", "NUL"} or (
+        len(stem) == 4 and stem[:3] in {"COM", "LPT"} and stem[3].isdigit()
+    ):
+        cleaned = f"_{cleaned}"
+    return cleaned[-200:]
+
+
+def build_metadata(
+    comment: str | None, expires: str | None, filename: str | None = None
+) -> dict | None:
+    """Return the metadata block for an envelope, or None when it is empty."""
+    name = safe_filename(filename) if filename else None
+    if not (comment or expires or name):
+        return None
+    metadata = {"comment": comment or "", "expires": expires or ""}
+    if name:
+        metadata["filename"] = name
+    return metadata
 
 
 def _prepare_plaintext(
@@ -531,12 +623,27 @@ def build_stego_payload(
     expires: str | None,
     *,
     version: int = VERSION,
+    filename: str | None = None,
+    size_limit: int | None = None,
 ) -> tuple[bytes, int, bytes, bytes]:
+    """Serialize an envelope.
+
+    ``filename`` is a convenience: it is left out rather than letting it push the
+    envelope past ``size_limit``.
+    """
     if version not in (VERSION, STREAMING_PRNG_VERSION):
         raise ValueError(f"Unsupported output version: {version}")
-    metadata = None
-    if comment or expires:
-        metadata = {"comment": comment or "", "expires": expires or ""}
+    validate_expiry(expires)
+    metadata = build_metadata(comment, expires, filename)
+    if filename and size_limit is not None:
+        size = estimate_stego_payload_size(
+            plaintext,
+            encrypted=bool(password),
+            compress=compress,
+            metadata=metadata,
+        )
+        if size > size_limit:
+            metadata = build_metadata(comment, expires)
     plaintext, payload_flags = _prepare_plaintext(
         plaintext, compress=compress, metadata=metadata
     )
@@ -547,9 +654,10 @@ def build_stego_payload(
     payload_bytes = plaintext
     if password:
         flags |= FLAG_ENCRYPTED
+        version = _ENCRYPTED_VERSION_FOR_LAYOUT[version]
         salt = os.urandom(DEFAULT_SALT_LEN)
         nonce = os.urandom(DEFAULT_NONCE_LEN)
-        key = derive_key(password, salt)
+        key = derive_key(password, salt, kdf_iterations(version))
         header = StegoHeader(
             flags=flags,
             salt=salt,
@@ -599,7 +707,7 @@ def parse_stego_payload(
     if header.flags & FLAG_ENCRYPTED:
         if not password:
             raise ValueError("Password required to decrypt payload")
-        key = derive_key(password, header.salt)
+        key = derive_key(password, header.salt, kdf_iterations(header.version))
         if header.version == LEGACY_VERSION:
             aad = (
                 MAGIC
@@ -618,7 +726,13 @@ def parse_stego_payload(
     else:
         plaintext = payload
 
-    if header.flags & FLAG_COMPRESSED:
+    plaintext, metadata = open_plaintext(header.flags, plaintext)
+    return header.flags, plaintext, metadata
+
+
+def open_plaintext(flags: int, plaintext: bytes) -> tuple[bytes, dict | None]:
+    """Undo compression and metadata framing, enforcing limits and expiry."""
+    if flags & FLAG_COMPRESSED:
         try:
             decompressor = zlib.decompressobj()
             plaintext = decompressor.decompress(
@@ -634,8 +748,8 @@ def parse_stego_payload(
             raise ValueError("Compressed payload could not be decompressed") from exc
 
     metadata = None
-    if header.flags & FLAG_META:
+    if flags & FLAG_META:
         metadata, plaintext = extract_metadata(plaintext)
         check_expiration(metadata)
 
-    return header.flags, plaintext, metadata
+    return plaintext, metadata

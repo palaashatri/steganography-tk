@@ -27,6 +27,7 @@ from stego.core import (
     FLAG_META,
     FLAG_PAYLOAD_IMAGE,
     FLAG_PAYLOAD_TEXT,
+    LEGACY_PBKDF2_ITERATIONS,
     LEGACY_VERSION,
     MAGIC,
     StegoHeader,
@@ -208,7 +209,7 @@ def _legacy_envelope(plaintext: bytes, flags: int, password: str) -> bytes:
         version=LEGACY_VERSION,
     )
     legacy_aad = MAGIC + bytes([LEGACY_VERSION, flags]) + salt + nonce
-    ciphertext = AESGCM(derive_key(password, salt)).encrypt(
+    ciphertext = AESGCM(derive_key(password, salt, LEGACY_PBKDF2_ITERATIONS)).encrypt(
         nonce, plaintext, legacy_aad
     )
     return header.to_bytes() + ciphertext
@@ -452,7 +453,7 @@ def test_mp3_mp4_v2_header_tampering_fails_authentication(
     blob = bytearray(
         _read_mp3_blob(output) if extension == ".mp3" else _read_mp4_blob(output)
     )
-    assert blob[4] == 2
+    assert blob[4] == 5  # encrypted version 2 layout
     blob[5] |= 0x20  # Keep encryption enabled while changing an authenticated flag.
     if extension == ".mp3":
         _write_mp3_blob(output, output, bytes(blob))

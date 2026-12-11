@@ -5,9 +5,9 @@ from __future__ import annotations
 import os
 import subprocess
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable
 from pathlib import Path
-from PIL import Image
+from PIL import Image, ImageOps
 import imageio.v2 as imageio
 import imageio_ffmpeg
 import numpy as np
@@ -20,11 +20,12 @@ from .core import (
     StegoHeader,
     _make_streaming_prng_rng,
     _permute_indices,
+    build_metadata,
     bytes_to_bits,
     embed_bytes_lsb,
     embed_bits_prng,
     embed_bytes_prng_streaming,
-    iter_prng_indices,
+    prng_index_array,
     make_rng,
     parse_header,
     build_stego_payload,
@@ -33,6 +34,7 @@ from .core import (
     FLAG_PAYLOAD_TEXT,
     max_input_payload_bytes,
 )
+from . import secure
 from .utils import (
     ensure_output_differs_from_input,
     ensure_output_differs_from_payloads,
@@ -40,16 +42,35 @@ from .utils import (
 )
 
 MAX_LEGACY_PRNG_CHANNELS = 32 * 1024 * 1024
+PRNG_METHODS = ("lsb-prng", "lsb-match-prng")
+SECURE_METHOD = "lsb-secure"
+IMAGE_METHODS = ("lsb", *PRNG_METHODS, SECURE_METHOD)
+_NO_PRNG_PAYLOAD = (
+    "No payload found: the PRNG key or method is wrong, or this image holds no data"
+)
 
 
-def load_image(path: str) -> Image.Image:
+def _open_image(path: str) -> Image.Image:
     try:
-        img = Image.open(path).convert("RGB")
+        image = Image.open(path)
+        image.load()
     except FileNotFoundError as exc:
         raise FileNotFoundError(f"Image not found: {path}") from exc
     except OSError as exc:
         raise ValueError(f"Could not open image '{path}': {exc}") from exc
-    return img
+    return image
+
+
+def load_image(path: str) -> Image.Image:
+    """Load the RGB channels of a stego image exactly as stored."""
+    return _open_image(path).convert("RGB")
+
+
+def load_cover_image(path: str) -> Image.Image:
+    """Load a cover upright (per EXIF), keeping any transparency."""
+    image = ImageOps.exif_transpose(_open_image(path))
+    transparent = "A" in image.getbands() or "transparency" in image.info
+    return image.convert("RGBA" if transparent else "RGB")
 
 
 def image_capacity_bytes(image: Image.Image) -> int:
@@ -62,9 +83,25 @@ def _require_output_suffix(path: str, suffix: str, mode: str) -> None:
         raise ValueError(f"{mode} output must use the {suffix.upper()} format")
 
 
+def _keep_alpha(
+    image: Image.Image, embed: Callable[[Image.Image], Image.Image]
+) -> Image.Image:
+    """Embed in RGB only and reattach the cover's alpha channel."""
+    if image.mode != "RGBA":
+        return embed(image)
+    result = embed(image.convert("RGB"))
+    result.putalpha(image.getchannel("A"))
+    return result
+
+
 def embed_stego_data_in_image(
     image: Image.Image, stego_data: bytes, method: str, prng_key: str | None
 ) -> Image.Image:
+    if image.mode == "RGBA":
+        return _keep_alpha(
+            image,
+            lambda rgb: embed_stego_data_in_image(rgb, stego_data, method, prng_key),
+        )
     rgb_image = image if image.mode == "RGB" else image.convert("RGB")
     if len(stego_data) > image_capacity_bytes(rgb_image):
         raise ValueError(
@@ -78,7 +115,7 @@ def embed_stego_data_in_image(
         header_len = 12 + stego_data[6] + stego_data[7]
         if len(stego_data) >= header_len:
             header = parse_header(stego_data[:header_len])
-    if header is not None and header.version == STREAMING_PRNG_VERSION:
+    if header is not None and header.layout == STREAMING_PRNG_VERSION:
         if method == "lsb" or not header.flags & FLAG_PRNG:
             raise ValueError("Version 3 image envelopes require a PRNG method")
         if bool(header.flags & FLAG_LSB_MATCH) != (method == "lsb-match-prng"):
@@ -101,56 +138,57 @@ def embed_stego_data_in_image(
     raise ValueError(f"Unknown method: {method}")
 
 
-def _iter_image_bits(
+def _bit_reader(
     image: Image.Image,
     method: str,
     prng_key: str | None,
     *,
     streaming_prng: bool = False,
     prng_count: int | None = None,
-) -> Iterator[int]:
+) -> Callable[[int, str], bytes]:
+    """Return ``read(count, error)``, which yields the next ``count`` bytes."""
     rgb_image = image if image.mode == "RGB" else image.convert("RGB")
-    if method == "lsb":
-        for y in range(rgb_image.height):
-            for x in range(rgb_image.width):
-                for channel in rgb_image.getpixel((x, y)):
-                    yield channel & 1
-    elif method in ("lsb-prng", "lsb-match-prng"):
+    channel_count = rgb_image.width * rgb_image.height * 3
+    channels: np.ndarray | None = None
+    positions: np.ndarray | None = None
+    if method != "lsb":
+        if method not in PRNG_METHODS:
+            raise ValueError(f"Unknown method: {method}")
         if not prng_key:
             raise ValueError("PRNG key required for PRNG methods")
-        channel_count = rgb_image.width * rgb_image.height * 3
+        channels = np.frombuffer(rgb_image.tobytes(), dtype=np.uint8)
         if streaming_prng:
-            pixels = rgb_image.load()
-            indices = iter_prng_indices(
+            positions = prng_index_array(
                 channel_count,
                 _make_streaming_prng_rng(prng_key, "indices"),
-                count=prng_count,
+                channel_count if prng_count is None else prng_count,
             )
-            for index in indices:
-                pixel_index, channel_index = divmod(index, 3)
-                x = pixel_index % rgb_image.width
-                y = pixel_index // rgb_image.width
-                yield pixels[x, y][channel_index] & 1
         else:
-            channels = rgb_image.tobytes()
-            indices = _permute_indices(len(channels), make_rng(prng_key))
-            for index in indices:
-                yield channels[index] & 1
-    else:
-        raise ValueError(f"Unknown method: {method}")
+            order = _permute_indices(channel_count, make_rng(prng_key))
+            positions = np.frombuffer(order, dtype=order.typecode)
+    limit = channel_count if positions is None else positions.size
+    offset = 0
 
+    def read(count: int, error: str) -> bytes:
+        nonlocal offset
+        start, stop = offset, offset + count * 8
+        if stop > limit:
+            raise ValueError(error)
+        offset = stop
+        if count == 0:
+            return b""
+        if positions is not None:
+            values = channels[positions[start:stop].astype(np.int64)]
+        else:
+            # Convert only the rows holding the requested bits.
+            row = rgb_image.width * 3
+            first, last = start // row, (stop - 1) // row + 1
+            rows = rgb_image.crop((0, first, rgb_image.width, last))
+            values = np.frombuffer(rows.tobytes(), dtype=np.uint8)
+            values = values[start - first * row : stop - first * row]
+        return np.packbits(values & 1).tobytes()
 
-def _read_image_bytes(bit_stream: Iterator[int], count: int, error: str) -> bytes:
-    result = bytearray()
-    try:
-        for _ in range(count):
-            byte = 0
-            for _ in range(8):
-                byte = (byte << 1) | next(bit_stream)
-            result.append(byte)
-    except StopIteration as exc:
-        raise ValueError(error) from exc
-    return bytes(result)
+    return read
 
 
 def _read_image_header_once(
@@ -160,31 +198,28 @@ def _read_image_header_once(
     *,
     streaming_prng: bool = False,
     prng_count: int | None = None,
-) -> tuple[StegoHeader, bytes, Iterator[int]]:
+) -> tuple[StegoHeader, bytes, Callable[[int, str], bytes]]:
     capacity = image_capacity_bytes(image)
-    bit_stream = _iter_image_bits(
+    read = _bit_reader(
         image,
         method,
         prng_key,
         streaming_prng=streaming_prng,
         prng_count=prng_count,
     )
-    prefix = _read_image_bytes(
-        bit_stream, 12, "Header too short; not a valid stego payload"
-    )
-    header_extra_len = prefix[6] + prefix[7]
-    header_bytes = prefix + _read_image_bytes(
-        bit_stream, header_extra_len, "Header incomplete; missing salt or nonce bytes"
+    prefix = read(12, "Header too short; not a valid stego payload")
+    header_bytes = prefix + read(
+        prefix[6] + prefix[7], "Header incomplete; missing salt or nonce bytes"
     )
     header = parse_header(header_bytes)
     if len(header_bytes) + header.payload_len > capacity:
         raise ValueError("Image does not contain the full payload")
-    return header, header_bytes, bit_stream
+    return header, header_bytes, read
 
 
 def _read_image_header(
     image: Image.Image, method: str, prng_key: str | None
-) -> tuple[StegoHeader, bytes, Iterator[int]]:
+) -> tuple[StegoHeader, bytes, Callable[[int, str], bytes]]:
     if method not in {"lsb", "lsb-prng", "lsb-match-prng"}:
         raise ValueError(f"Unknown method: {method}")
     is_prng = method != "lsb"
@@ -192,7 +227,7 @@ def _read_image_header(
         raise ValueError("PRNG key required for PRNG methods")
     if not is_prng:
         result = _read_image_header_once(image, method, prng_key)
-        if result[0].version == STREAMING_PRNG_VERSION:
+        if result[0].layout == STREAMING_PRNG_VERSION:
             raise ValueError("Version 3 image envelope requires a PRNG method")
         return result
 
@@ -211,7 +246,7 @@ def _read_image_header(
         streaming_result = None
     if streaming_result is not None:
         streaming_header = streaming_result[0]
-        if streaming_header.version == STREAMING_PRNG_VERSION:
+        if streaming_header.layout == STREAMING_PRNG_VERSION:
             if not streaming_header.flags & FLAG_PRNG:
                 raise ValueError("Unsupported version 3 PRNG image envelope")
             expected_lsb_match = method == "lsb-match-prng"
@@ -235,13 +270,16 @@ def _read_image_header(
     channel_count = image.width * image.height * 3
     if channel_count > MAX_LEGACY_PRNG_CHANNELS:
         raise ValueError(
-            "Legacy version 1 and 2 PRNG images are limited to "
-            f"{MAX_LEGACY_PRNG_CHANNELS:,} channel positions; this carrier has "
-            f"{channel_count:,}. Version 3 PRNG images do not have this limit."
+            f"{_NO_PRNG_PAYLOAD}. Legacy version 1 and 2 PRNG images are limited to "
+            f"{MAX_LEGACY_PRNG_CHANNELS:,} channel positions, so a larger one cannot "
+            "be read."
         )
 
-    legacy_result = _read_image_header_once(image, method, prng_key)
-    if legacy_result[0].version == STREAMING_PRNG_VERSION:
+    try:
+        legacy_result = _read_image_header_once(image, method, prng_key)
+    except ValueError as exc:
+        raise ValueError(f"{_NO_PRNG_PAYLOAD} ({exc})") from exc
+    if legacy_result[0].layout == STREAMING_PRNG_VERSION:
         raise ValueError("Unsupported version 3 PRNG image envelope")
     return legacy_result
 
@@ -250,17 +288,15 @@ def extract_image_header(
     image: Image.Image, method: str, prng_key: str | None
 ) -> StegoHeader:
     """Read and validate the image envelope header without loading its payload."""
-    header, _header_bytes, _bit_stream = _read_image_header(image, method, prng_key)
+    header, _header_bytes, _read = _read_image_header(image, method, prng_key)
     return header
 
 
 def extract_stego_data_from_image(
     image: Image.Image, method: str, prng_key: str | None
 ) -> bytes:
-    header, header_bytes, bit_stream = _read_image_header(image, method, prng_key)
-    payload = _read_image_bytes(
-        bit_stream, header.payload_len, "Image does not contain the full payload"
-    )
+    header, header_bytes, read = _read_image_header(image, method, prng_key)
+    payload = read(header.payload_len, "Image does not contain the full payload")
     return header_bytes + payload
 
 
@@ -271,14 +307,22 @@ def max_image_payload_bytes(
     compress: bool,
     comment: str | None,
     expires: str | None,
+    filename: str | None = None,
+    method: str = "lsb",
 ) -> int:
     """Return the input limit that an image envelope can accept before embedding."""
-    metadata = None
-    if comment or expires:
-        metadata = {"comment": comment or "", "expires": expires or ""}
+    metadata = build_metadata(comment, expires, filename)
 
     if compress:
         return max_input_payload_bytes(compress=True, metadata=metadata)
+
+    if method == SECURE_METHOD:
+        metadata_size = estimate_stego_payload_size(
+            b"", encrypted=False, compress=False, metadata=metadata
+        ) - estimate_stego_payload_size(
+            b"", encrypted=False, compress=False, metadata=None
+        )
+        return secure.capacity_bytes(image) - metadata_size
 
     empty_envelope_size = estimate_stego_payload_size(
         b"",
@@ -287,6 +331,97 @@ def max_image_payload_bytes(
         metadata=metadata,
     )
     return image_capacity_bytes(image) - empty_envelope_size
+
+
+def default_encode_method(password: str | None) -> str:
+    """Scatter by default whenever there is a password to derive positions from."""
+    return SECURE_METHOD if password else "lsb"
+
+
+def encode_into_image(
+    image: Image.Image,
+    payload: bytes,
+    *,
+    method: str,
+    password: str | None = None,
+    prng_key: str | None = None,
+    compress: bool = False,
+    comment: str | None = None,
+    expires: str | None = None,
+    filename: str | None = None,
+    flags: int = 0,
+) -> Image.Image:
+    """Build the right envelope for ``method`` and embed it in a copy of ``image``."""
+    if method not in IMAGE_METHODS:
+        raise ValueError(f"Unknown method: {method}")
+    if method == SECURE_METHOD:
+        metadata = build_metadata(comment, expires, filename)
+        if filename and (
+            estimate_stego_payload_size(
+                payload, encrypted=False, compress=compress, metadata=metadata
+            )
+            - estimate_stego_payload_size(
+                b"", encrypted=False, compress=False, metadata=None
+            )
+            > secure.capacity_bytes(image)
+        ):
+            metadata = build_metadata(comment, expires)
+        return _keep_alpha(
+            image,
+            lambda rgb: secure.embed(
+                rgb,
+                payload,
+                password,
+                compress=compress,
+                metadata=metadata,
+                expires=expires,
+            ),
+        )
+    version = VERSION
+    if method in PRNG_METHODS:
+        flags |= FLAG_PRNG
+        if method == "lsb-match-prng":
+            flags |= FLAG_LSB_MATCH
+        version = STREAMING_PRNG_VERSION
+    stego_data = build_stego_payload(
+        payload,
+        flags,
+        password,
+        compress,
+        comment,
+        expires,
+        version=version,
+        filename=filename,
+        size_limit=image_capacity_bytes(image),
+    )[0]
+    return embed_stego_data_in_image(image, stego_data, method, prng_key)
+
+
+def decode_from_image(
+    image: Image.Image,
+    *,
+    method: str | None = None,
+    password: str | None = None,
+    prng_key: str | None = None,
+) -> tuple[bytes, dict | None]:
+    """Decode a payload. Without ``method``, try sequential then secure."""
+    if method is None:
+        try:
+            header = extract_image_header(image, "lsb", None)
+        except ValueError as exc:
+            if password:
+                return secure.extract(image, password)
+            raise ValueError(
+                f"No payload found. If a password or PRNG key was used, supply it "
+                f"({exc})"
+            ) from exc
+        del header
+        method = "lsb"
+    if method == SECURE_METHOD:
+        return secure.extract(image, password)
+    stego_data = extract_stego_data_from_image(image, method, prng_key)
+    _flags, plaintext, metadata = parse_stego_payload(stego_data, password)
+    return plaintext, metadata
 
 
 def read_payload(
@@ -365,11 +500,12 @@ def embed_data_in_video_frame(
     message: str | None = None,
     in_file: str | None = None,
     password: str | None = None,
-    method: str = "lsb",
+    method: str | None = None,
     prng_key: str | None = None,
     compress: bool = False,
     comment: str | None = None,
     expires: str | None = None,
+    store_filename: bool = True,
 ) -> None:
     _require_output_suffix(output_path, ".mkv", "Video-frame")
     ensure_output_differs_from_input(video_path, output_path, "Video-frame")
@@ -385,26 +521,32 @@ def embed_data_in_video_frame(
         except IndexError as exc:
             raise ValueError("Frame index out of range") from exc
         selected_image = Image.fromarray(selected_frame).convert("RGB")
+        method = method or default_encode_method(password)
+        filename = Path(in_file).name if in_file and store_filename else None
         payload_limit = max_image_payload_bytes(
             selected_image,
             password=password,
             compress=compress,
             comment=comment,
             expires=expires,
+            method=method,
         )
         payload = read_payload(message, in_file, max_bytes=payload_limit)
-        flags = FLAG_PAYLOAD_TEXT
-        version = VERSION
-        if method in {"lsb-prng", "lsb-match-prng"}:
-            flags |= FLAG_PRNG
-            if method == "lsb-match-prng":
-                flags |= FLAG_LSB_MATCH
-            version = STREAMING_PRNG_VERSION
-        stego_data, _flags, _salt, _nonce = build_stego_payload(
-            payload, flags, password, compress, comment, expires, version=version
+        # Embed once up front so capacity and key errors surface before rewriting.
+        stego_frame = np.asarray(
+            encode_into_image(
+                selected_image,
+                payload,
+                method=method,
+                password=password,
+                prng_key=prng_key,
+                compress=compress,
+                comment=comment,
+                expires=expires,
+                filename=filename,
+                flags=FLAG_PAYLOAD_TEXT,
+            )
         )
-        if len(stego_data) > image_capacity_bytes(selected_image):
-            raise ValueError("Payload too large for selected frame")
         fps = meta.get("fps") or 24
     finally:
         probe.close()
@@ -439,10 +581,7 @@ def embed_data_in_video_frame(
             try:
                 for idx, frame in enumerate(reader):
                     if idx == frame_index:
-                        pil = Image.fromarray(frame).convert("RGB")
-                        frame = np.asarray(
-                            embed_stego_data_in_image(pil, stego_data, method, prng_key)
-                        )
+                        frame = stego_frame
                     else:
                         frame = np.asarray(Image.fromarray(frame).convert("RGB"))
                     writer.append_data(frame)
@@ -467,8 +606,9 @@ def extract_data_from_video_frame(
     video_path: str,
     frame_index: int,
     password: str | None = None,
-    method: str = "lsb",
+    method: str | None = None,
     prng_key: str | None = None,
+    metadata_sink: dict | None = None,
 ) -> bytes:
     if frame_index < 0:
         raise ValueError("Frame index out of range")
@@ -480,6 +620,9 @@ def extract_data_from_video_frame(
     finally:
         reader.close()
     pil = Image.fromarray(frame).convert("RGB")
-    stego_data = extract_stego_data_from_image(pil, method, prng_key)
-    _flags, plaintext, _meta = parse_stego_payload(stego_data, password)
+    plaintext, metadata = decode_from_image(
+        pil, method=method, password=password, prng_key=prng_key
+    )
+    if metadata_sink is not None and metadata:
+        metadata_sink.update(metadata)
     return plaintext

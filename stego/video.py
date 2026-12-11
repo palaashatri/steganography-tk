@@ -18,6 +18,7 @@ from .core import (
     FFMPEG_VIDEO_EXTS,
     MP4_CONTAINER_EXTS,
     MAX_METADATA_STEGO_BYTES,
+    build_metadata,
     build_stego_payload,
     decode_stego_base64,
     ensure_metadata_capacity,
@@ -350,6 +351,7 @@ def embed_data_in_video(
     compress: bool = False,
     comment: str | None = None,
     expires: str | None = None,
+    store_filename: bool = True,
 ) -> None:
     """Store a payload in visible video metadata for the selected container."""
     ensure_output_differs_from_payloads(output_path, in_file, image_path, mp3_path)
@@ -378,6 +380,7 @@ def embed_data_in_video(
             compress=compress,
             comment=comment,
             expires=expires,
+            store_filename=store_filename,
         )
         return
     if image_path or mp3_path:
@@ -385,16 +388,14 @@ def embed_data_in_video(
             "Image/MP3 payloads are only supported for MP4-family containers"
         )
 
-    metadata = (
-        {"comment": comment or "", "expires": expires or ""}
-        if comment or expires
-        else None
-    )
+    filename = Path(in_file).name if in_file and store_filename else None
+    metadata = build_metadata(comment, expires, filename)
     max_bytes = max_input_payload_bytes(compress=compress, metadata=metadata)
     payload = read_payload(message, in_file, max_bytes=max_bytes)
     flags = FLAG_PAYLOAD_TEXT
     stego_data, _flags, _salt, _nonce = build_stego_payload(
-        payload, flags, password, compress, comment, expires
+        payload, flags, password, compress, comment, expires, filename=filename,
+        size_limit=MAX_METADATA_STEGO_BYTES,
     )
     ensure_metadata_capacity(stego_data)
     stego_b64 = base64.b64encode(stego_data).decode("ascii")
@@ -403,20 +404,27 @@ def embed_data_in_video(
 
 
 def extract_data_from_video(
-    video_path: str, output_path: str, password: str | None = None
+    video_path: str,
+    output_path: str,
+    password: str | None = None,
+    metadata_sink: dict | None = None,
 ) -> None:
     """Extract a payload from visible video metadata."""
     ensure_output_differs_from_input(video_path, output_path, "Video")
     backend = _video_metadata_backend(video_path)
     if backend == "mp4":
-        extract_data_from_mp4(video_path, output_path, password=password)
+        extract_data_from_mp4(
+            video_path, output_path, password=password, metadata_sink=metadata_sink
+        )
         return
     if backend is None:
         raise ValueError("Unsupported video format")
 
     stego_b64 = _ffmpeg_extract_comment(video_path)
     stego_data = decode_stego_base64(stego_b64)
-    _flags, plaintext, _meta = parse_stego_payload(stego_data, password)
+    _flags, plaintext, metadata = parse_stego_payload(stego_data, password)
+    if metadata_sink is not None and metadata:
+        metadata_sink.update(metadata)
     with open(output_path, "wb") as f:
         f.write(plaintext)
     logging.info("Extracted text/file from video: %s", output_path)
