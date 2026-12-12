@@ -553,7 +553,10 @@ def safe_filename(name: object) -> str | None:
     base = name.replace("\\", "/").rsplit("/", 1)[-1]
     cleaned = "".join(
         char for char in base if char.isprintable() and char not in _UNSAFE_NAME_CHARS
-    ).strip(" .")
+    )
+    # Truncate first, leaving room for the protective prefix, so the reserved-name
+    # check sees the name that is actually returned.
+    cleaned = cleaned.strip(" .")[-199:].strip(" .")
     if not cleaned:
         return None
     stem = cleaned.split(".", 1)[0].upper()
@@ -561,7 +564,7 @@ def safe_filename(name: object) -> str | None:
         len(stem) == 4 and stem[:3] in {"COM", "LPT"} and stem[3].isdigit()
     ):
         cleaned = f"_{cleaned}"
-    return cleaned[-200:]
+    return cleaned
 
 
 def build_metadata(
@@ -591,7 +594,15 @@ def _prepare_plaintext(
 
 
 def max_input_payload_bytes(*, compress: bool, metadata: dict | None) -> int:
-    """Bound source reads before compression and metadata envelope checks."""
+    """Bound source reads before compression and metadata envelope checks.
+
+    The optional file name never lowers the bound: ``build_stego_payload`` drops
+    it instead when it would push a payload over the limit.
+    """
+    if metadata and "filename" in metadata:
+        metadata = {key: value for key, value in metadata.items() if key != "filename"}
+        if not (metadata.get("comment") or metadata.get("expires")):
+            metadata = None
     prepared_empty, _flags = apply_metadata(b"", metadata)
     if not compress:
         return MAX_METADATA_STEGO_BYTES
@@ -635,14 +646,20 @@ def build_stego_payload(
         raise ValueError(f"Unsupported output version: {version}")
     validate_expiry(expires)
     metadata = build_metadata(comment, expires, filename)
-    if filename and size_limit is not None:
-        size = estimate_stego_payload_size(
-            plaintext,
-            encrypted=bool(password),
-            compress=compress,
-            metadata=metadata,
-        )
-        if size > size_limit:
+    if filename and metadata and "filename" in metadata:
+        drop = False
+        if compress:
+            meta_len = len(json.dumps(metadata).encode("utf-8"))
+            drop = 4 + meta_len + len(plaintext) > MAX_DECOMPRESSED_PAYLOAD_BYTES
+        if not drop and size_limit is not None:
+            size = estimate_stego_payload_size(
+                plaintext,
+                encrypted=bool(password),
+                compress=compress,
+                metadata=metadata,
+            )
+            drop = size > size_limit
+        if drop:
             metadata = build_metadata(comment, expires)
     plaintext, payload_flags = _prepare_plaintext(
         plaintext, compress=compress, metadata=metadata

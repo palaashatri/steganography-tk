@@ -489,11 +489,12 @@ def test_uncompressed_capacity_file_uses_stat_and_includes_full_envelope(
     payload = b"uncompressed payload bytes"
     payload_path.write_bytes(payload)
     metadata = {"comment": "review", "expires": "2030-01-02"}
+    # The encoder also stores the file's name, so the estimate must count it.
     expected = estimate_stego_payload_size(
         payload,
         encrypted=True,
         compress=False,
-        metadata=metadata,
+        metadata={**metadata, "filename": payload_path.name},
     )
 
     def fail_read(_path):
@@ -1683,14 +1684,56 @@ def test_cancel_stops_a_running_job():
     from gui.jobs import Job, JobCancelled
 
     job = Job()
-    timer = threading.Timer(0.3, job.cancel)
-    timer.start()
+    # The child says it is running before Cancel is requested, so this really
+    # exercises stopping a live process rather than the pre-start guard.
+    code = "import sys, time; print('up', flush=True); time.sleep(30)"
+    seen = {}
+
+    def cancel_when_running() -> None:
+        deadline = time.monotonic() + 20
+        while job._process is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        seen["pid"] = job._process.pid if job._process else None
+        time.sleep(1.0)  # let the interpreter reach its print
+        job.cancel()
+
+    worker = threading.Thread(target=cancel_when_running)
+    worker.start()
     started = time.monotonic()
     with pytest.raises(JobCancelled):
-        job.run([sys.executable, "-c", "import time; time.sleep(30)"])
+        job.run([sys.executable, "-c", code])
+    worker.join()
+    assert seen["pid"] is not None
     assert time.monotonic() - started < 10
+    # Cancel before the next command starts is a separate guarantee.
     with pytest.raises(JobCancelled):
         job.run([sys.executable, "-c", "pass"])
+
+
+def test_cancel_after_success_keeps_the_result():
+    from gui.jobs import Job
+
+    job = Job()
+    result = job.run([sys.executable, "-c", "print('done')"])
+    job.cancel()  # arrives after the command already finished
+    assert result.returncode == 0 and result.stdout.strip() == "done"
+
+
+def test_timeout_kills_descendants_holding_the_pipes():
+    import subprocess
+    import time
+
+    from gui.jobs import Job
+
+    code = (
+        "import subprocess, sys; "
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+        "sys.exit(0)"
+    )
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        Job().run([sys.executable, "-c", code], timeout=0.5)
+    assert time.monotonic() - started < 15
 
 
 def test_old_vault_still_opens_and_is_upgraded_on_save(tmp_path):

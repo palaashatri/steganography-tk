@@ -495,4 +495,8 @@ def apply_stored_suffixes(destinations: Sequence[Path], metadata_dir: Path) -> N
             continue
         renamed = destination.with_suffix(suffix)
         if not renamed.exists():
-            destination.rename(renamed)
+            try:
+                destination.rename(renamed)
+            except OSError:
+                # The name is a convenience; keep the decoded file as it is.
+                continue

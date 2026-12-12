@@ -445,6 +445,8 @@ class ShellMixin:
             else:
                 box.pack_forget()
         self._layout_preview()
+        # Each form keeps its own file; show the one that is now on screen.
+        self.root.after_idle(self._refresh_preview)
 
     def _on_resize(self, event) -> None:
         if event.widget is self.root:
@@ -454,9 +456,13 @@ class ShellMixin:
         """Show the panel only when wanted, relevant and there is room."""
         width = self.root.winfo_width()
         roomy = width <= 1 or width >= 1100
+        column = self.preview_frame.master
         if self.preview_visible.get() and self._preview_kind and roomy:
+            column.columnconfigure(1, minsize=300)
             self.preview_frame.grid()
         else:
+            # An empty column keeps its minimum width unless it is released.
+            column.columnconfigure(1, minsize=0)
             self.preview_frame.grid_remove()
 
     def _quick_open(self) -> None:
@@ -526,6 +532,9 @@ class ShellMixin:
         """Handle window close event."""
         if self._job is not None:
             self._job.cancel()
+            self._job.wait(3)
+        # Tk will never poll the job's result again, so remove what it left.
+        self._discard_leftovers()
         self._save_preferences()
         self.root.destroy()
 

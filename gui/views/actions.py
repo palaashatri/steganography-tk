@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+import secrets
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -29,11 +31,31 @@ import shutil
 import tempfile
 
 from gui.jobs import Job, JobCancelled
+from stego.utils import paths_refer_to_same_file
 from gui.widgets import (
     KEYED_METHODS,
     ResultPanel,
     method_arguments,
 )
+
+
+# Returned by an ``on_success`` callback that finishes the cleanup itself later.
+DEFER_CLEANUP = object()
+
+
+def _alias_of_input(command: list[str], skip: int, destination: Path) -> str | None:
+    """An existing file named in ``command`` that ``destination`` would replace."""
+    for index, argument in enumerate(command):
+        if index in (skip, skip + 1) or not argument or argument.startswith("-"):
+            continue
+        try:
+            if Path(argument).is_file() and paths_refer_to_same_file(
+                argument, destination
+            ):
+                return argument
+        except (OSError, ValueError):
+            continue
+    return None
 
 
 class ActionsMixin:
@@ -70,11 +92,28 @@ class ActionsMixin:
         self._set_status(f"{action} cancelled")
         self._add_history(action, "Cancelled", "Stopped by user")
 
+    def _track(self, path: Path) -> Path:
+        """Remember a scratch file or folder so closing the window removes it."""
+        self._cleanup_paths.add(path)
+        return path
+
+    def _discard(self, path: Path) -> None:
+        """Remove a scratch file or folder now and stop tracking it."""
+        self._cleanup_paths.discard(path)
+        if path.is_dir():
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            path.unlink(missing_ok=True)
+
+    def _discard_leftovers(self) -> None:
+        for path in list(self._cleanup_paths):
+            self._discard(path)
+
     def _run_command(
         self,
         cmd: list[str],
         action: str,
-        on_success: Optional[Callable[[str], None]] = None,
+        on_success: Optional[Callable[[str], Any]] = None,
         *,
         password: str | None = None,
         prng_key: str | None = None,
@@ -84,22 +123,41 @@ class ActionsMixin:
         command, credential_input = build_secret_command(
             cmd, password=password, prng_key=prng_key
         )
+        # The CLI writes to a file this job owns and the result is moved into
+        # place on success, so cancelling can only ever delete our own file.
+        destination = Path(output) if output else None
+        staged: Path | None = None
+        if destination is not None and "--out" in command:
+            slot = command.index("--out") + 1
+            if slot < len(command) and command[slot] == output:
+                clash = _alias_of_input(command, slot - 1, destination)
+                if clash is not None:
+                    messagebox.showerror(
+                        "Error",
+                        "The output file must differ from the input files "
+                        f"({Path(clash).name}).",
+                    )
+                    if cleanup:
+                        cleanup()
+                    return
+                staged = destination.with_name(
+                    f".{destination.stem[:80]}.{secrets.token_hex(4)}"
+                    f"{destination.suffix}"
+                )
+                command = [*command[:slot], str(staged), *command[slot + 1 :]]
         job = self._start_job(action)
         if job is None:
             if cleanup:
                 cleanup()
             return
-        # A cancelled run must not leave a partial file it created.
-        remove_on_cancel = (
-            Path(output) if output and not Path(output).exists() else None
-        )
+        if staged is not None:
+            self._track(staged)
 
         def done(result: Any, error: Exception | None) -> None:
             self._finish_job()
+            deferred = False
             try:
                 if isinstance(error, JobCancelled):
-                    if remove_on_cancel is not None:
-                        remove_on_cancel.unlink(missing_ok=True)
                     self._report_cancel(action)
                 elif error is not None:
                     self._set_status(f"{action} error")
@@ -116,15 +174,35 @@ class ActionsMixin:
                     messagebox.showerror("Error", message)
                 else:
                     stdout = result.stdout.strip()
+                    if staged is not None:
+                        try:
+                            os.replace(staged, destination)
+                        except OSError as exc:
+                            self._set_status(f"{action} failed")
+                            self._add_history(action, "Failed", str(exc))
+                            messagebox.showerror(
+                                "Error", f"Could not write {destination}: {exc}"
+                            )
+                            return
                     self._set_status(f"{action} complete")
                     self._add_history(action, "Success", stdout or "OK")
                     if on_success:
-                        on_success(stdout)
+                        deferred = on_success(stdout) is DEFER_CLEANUP
             finally:
-                if cleanup:
+                if staged is not None:
+                    self._discard(staged)
+                if cleanup and not deferred:
                     cleanup()
 
         self._background(lambda: job.run(command, input=credential_input), done)
+
+    def _confirm_replace(self, path: str) -> bool:
+        """Ask before overwriting a file the user typed rather than chose in Save As."""
+        if path in self._confirmed_outputs or not Path(path).exists():
+            return True
+        return messagebox.askyesno(
+            "Replace file?", f"{path} already exists. Replace it?"
+        )
 
     def _reveal(
         self,
@@ -140,25 +218,36 @@ class ActionsMixin:
         if self._job is not None:
             self._start_job(action)
             return
+        # Only a blank field means "show it here"; a typed path is kept exactly.
+        save_to_file = bool(output.strip())
+        if save_to_file and not self._confirm_replace(output):
+            return
         panel.clear()
-        scratch = Path(tempfile.mkdtemp(prefix="stego-reveal-"))
-        output = output.strip()
-        target = output or str(scratch / "payload")
+        scratch = self._track(Path(tempfile.mkdtemp(prefix="stego-reveal-")))
+        target = output if save_to_file else str(scratch / "payload")
         details_path = scratch / "metadata.json"
         command = [*build(target), "--metadata-out", str(details_path)]
 
-        def on_success(_stdout: str) -> None:
+        def on_success(_stdout: str) -> Any:
             details = json.loads(details_path.read_text(encoding="utf-8"))
             name = details.get("filename")
-            if output:
+            if save_to_file:
                 note = f"\nOriginal file name: {name}" if name else ""
                 messagebox.showinfo(
                     "Success", f"Decoded output saved to {output}{note}"
                 )
-            else:
-                panel.show(
-                    Path(target).read_bytes(), name, details.get("comment", "")
-                )
+                return None
+
+            def shown(data: Any, error: Exception | None) -> None:
+                self._discard(scratch)
+                if error is not None:
+                    messagebox.showerror("Error", f"Could not read the result: {error}")
+                else:
+                    panel.show(data, name, details.get("comment", ""))
+
+            # A large payload must not freeze the window while it is read.
+            self._background(lambda: Path(target).read_bytes(), shown)
+            return DEFER_CLEANUP
 
         self._run_command(
             command,
@@ -166,8 +255,8 @@ class ActionsMixin:
             on_success,
             password=password,
             prng_key=prng_key,
-            output=output or None,
-            cleanup=lambda: shutil.rmtree(scratch, ignore_errors=True),
+            output=output if save_to_file else None,
+            cleanup=lambda: self._discard(scratch),
         )
 
     def _encode_image(
@@ -225,9 +314,15 @@ class ActionsMixin:
             cmd.extend(["--expires", expires])
 
         def on_success(_stdout: str) -> None:
-            messagebox.showinfo(
-                "Image encode complete",
-                build_image_encode_success_message(output),
+            def shown(message: str | None, error: Exception | None) -> None:
+                if error is not None:
+                    # The self-check is a bonus; the encode itself succeeded.
+                    message = f"Saved PNG: {output}\n\n(Self-check unavailable: {error})"
+                messagebox.showinfo("Image encode complete", message)
+
+            # Reading the PNG back for the statistic can take a while on large images.
+            self._background(
+                lambda: build_image_encode_success_message(output), shown
             )
 
         self._run_command(

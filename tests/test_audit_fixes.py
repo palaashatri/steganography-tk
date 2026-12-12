@@ -131,6 +131,21 @@ def test_secure_format_is_stable():
     assert digest == POSITIONS_DIGEST
 
 
+def test_secure_v4_fixture_still_decodes():
+    """A saved lsb-secure image must stay readable whatever the encoder does."""
+    from pathlib import Path
+
+    fixture = Path(__file__).parent / "fixtures" / "formats" / "v4-secure.png"
+    with Image.open(fixture) as image:
+        payload, metadata = secure.extract(image.convert("RGB"), "fixture-pass")
+    assert payload == b"fixed v4 payload"
+    assert metadata == {
+        "comment": "fixture comment",
+        "expires": "",
+        "filename": "note.txt",
+    }
+
+
 def test_secure_positions_are_distinct_and_prefix_stable():
     everything = secure._positions(5000, bytes(32), 5000 - 128)
     assert sorted(everything) == list(range(128, 5000))
@@ -201,3 +216,53 @@ def test_new_encrypted_envelopes_use_the_higher_cost():
     assert core.parse_stego_payload(envelope, "pw")[1] == b"x"
     plain = core.build_stego_payload(b"x", 0, None, False, None, None)[0]
     assert plain[4] == core.VERSION  # older releases can still read these
+
+
+def test_metadata_out_cannot_replace_the_carrier_or_the_payload(temp_dir):
+    noise().save(temp_dir / "cover.png")
+    run(
+        "encode", "--image", temp_dir / "cover.png", "--out", temp_dir / "s.png",
+        "--message", "hello",
+    )  # fmt: skip
+    carrier = (temp_dir / "s.png").read_bytes()
+    with pytest.raises(SystemExit):
+        run(
+            "decode", "--image", temp_dir / "s.png", "--out", temp_dir / "p.bin",
+            "--metadata-out", temp_dir / "s.png",
+        )  # fmt: skip
+    assert (temp_dir / "s.png").read_bytes() == carrier
+    with pytest.raises(SystemExit):
+        run(
+            "decode", "--image", temp_dir / "s.png", "--out", temp_dir / "p.bin",
+            "--metadata-out", temp_dir / "p.bin",
+        )  # fmt: skip
+    assert not (temp_dir / "p.bin").exists()
+
+
+def test_safe_filename_checks_reserved_names_after_truncating():
+    name = core.safe_filename("x" * 10 + "CON." + "y" * 196)
+    assert name is not None and len(name) <= 200
+    assert core.safe_filename(name) == name
+    assert core.safe_filename("CON.txt") == "_CON.txt"
+    assert core.safe_filename("y" * 300) == "y" * 199
+
+
+def test_file_name_never_lowers_the_decompression_read_bound():
+    metadata = core.build_metadata("note", None, "secret.bin")
+    plain = core.build_metadata("note", None)
+    assert core.max_input_payload_bytes(
+        compress=True, metadata=metadata
+    ) == core.max_input_payload_bytes(compress=True, metadata=plain)
+
+
+def test_file_name_is_dropped_when_it_would_exceed_the_decompression_limit(
+    monkeypatch,
+):
+    monkeypatch.setattr(core, "MAX_DECOMPRESSED_PAYLOAD_BYTES", 1000)
+    payload = b"a" * 990  # fits on its own, but not with a name
+    stego, *_ = core.build_stego_payload(
+        payload, 0, None, True, None, None, filename="secret.bin"
+    )
+    _flags, plaintext, metadata = core.parse_stego_payload(stego, None)
+    assert plaintext == payload
+    assert not metadata or "filename" not in metadata

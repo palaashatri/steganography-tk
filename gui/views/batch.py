@@ -376,8 +376,10 @@ class BatchMixin:
             error = error or crash
             if isinstance(error, JobCancelled) and len(completed) < len(destinations):
                 destinations[len(completed)].unlink(missing_ok=True)
-            apply_stored_suffixes(destinations[: len(completed)], scratch)
-            shutil.rmtree(scratch, ignore_errors=True)
+            try:
+                apply_stored_suffixes(destinations[: len(completed)], scratch)
+            finally:
+                shutil.rmtree(scratch, ignore_errors=True)
             if error is None:
                 self._set_status("Batch decode complete")
                 self._add_history("Batch decode", "Success", f"{len(source_files)} files")

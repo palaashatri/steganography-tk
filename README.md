@@ -56,7 +56,7 @@ Run the GUI with:
 python gui/main.py
 ```
 
-Leave the output field empty on a Reveal tab to see the decoded text in the window.
+Leave the output field empty on a Reveal tab to see the decoded text in the window. Text longer than 256 KiB, and binary data, is not shown there; use **Save As…** on the result panel instead.
 
 On Unix-like systems, `./run.sh` creates the local environment and runs a temporary PNG round-trip demo. Pass CLI arguments to use the script as a convenience launcher.
 

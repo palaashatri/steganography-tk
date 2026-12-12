@@ -68,6 +68,13 @@ class SteganographyGUI(
         self.recent_files: list[str] = []
         self.action_buttons: list = []
         self._job = None
+        self._cleanup_paths: set = set()
+        self._preview_timers: dict[str, str] = {}
+        self._preview_active: set[str] = set()
+        self._preview_pending: dict[str, tuple] = {}
+        self._preview_fields: list[tuple] = []
+        self._analysis_tokens: dict[str, int] = {}
+        self._confirmed_outputs: set[str] = set()
         self._preview_kind: str | None = "image"
         self._background_generation: dict[str, int] = {}
         self.preferences = self._load_preferences()

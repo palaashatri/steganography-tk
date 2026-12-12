@@ -28,6 +28,8 @@ except Exception:
 
 from queue import Empty, Queue
 
+PREVIEW_DEBOUNCE_MS = 150
+
 
 class PanelsMixin:
     """Previews, history and shared form rows."""
@@ -62,9 +64,17 @@ class PanelsMixin:
         path: str,
         load: Callable[[str], Any],
     ) -> None:
-        """Load a preview in the background; only the newest request is shown."""
+        """Load a preview in the background; only the newest request is shown.
+
+        Edits are debounced, and at most one load per kind runs at a time with
+        one newer request waiting, so typing a path cannot pile up workers.
+        """
         generation = self._background_generation.get(kind, 0) + 1
         self._background_generation[kind] = generation
+        timer = self._preview_timers.pop(kind, None)
+        if timer is not None:
+            self.root.after_cancel(timer)
+        self._preview_pending.pop(kind, None)
         if not path:
             label.configure(text=f"No {'PDF' if kind == 'pdf' else kind} selected")
             if kind in ("image", "video"):
@@ -72,23 +82,62 @@ class PanelsMixin:
                 setattr(self, f"_preview_{kind}_ref", None)
             return
         label.configure(text="Loading preview…")
+        self._preview_timers[kind] = self.root.after(
+            PREVIEW_DEBOUNCE_MS,
+            lambda: self._start_preview(kind, label, path, load, generation),
+        )
+
+    def _start_preview(
+        self,
+        kind: str,
+        label: ttk.Label,
+        path: str,
+        load: Callable[[str], Any],
+        generation: int,
+    ) -> None:
+        self._preview_timers.pop(kind, None)
+        if generation != self._background_generation[kind]:
+            return
+        if kind in self._preview_active:
+            self._preview_pending[kind] = (label, path, load, generation)
+            return
+        self._preview_active.add(kind)
 
         def done(result: Any, error: Exception | None) -> None:
-            if generation != self._background_generation[kind]:
-                return
-            if error is not None:
-                label.configure(text="Preview unavailable")
-                if kind in ("image", "video"):
-                    label.configure(image="")
-                    setattr(self, f"_preview_{kind}_ref", None)
-            elif isinstance(result, str):
-                label.configure(text=result)
-            else:
-                photo = ImageTk.PhotoImage(result)
-                label.configure(image=photo, text="")
-                setattr(self, f"_preview_{kind}_ref", photo)
+            self._preview_active.discard(kind)
+            pending = self._preview_pending.pop(kind, None)
+            if generation == self._background_generation[kind]:
+                self._show_preview(kind, label, result, error)
+            if pending is not None:
+                self._start_preview(kind, *pending)
 
         self._background(lambda: load(path), done)
+
+    def _show_preview(
+        self, kind: str, label: ttk.Label, result: Any, error: Exception | None
+    ) -> None:
+        if error is not None:
+            label.configure(text="Preview unavailable")
+            if kind in ("image", "video"):
+                label.configure(image="")
+                setattr(self, f"_preview_{kind}_ref", None)
+        elif isinstance(result, str):
+            label.configure(text=result)
+        else:
+            photo = ImageTk.PhotoImage(result)
+            label.configure(image=photo, text="")
+            setattr(self, f"_preview_{kind}_ref", photo)
+
+    def _refresh_preview(self) -> None:
+        """Preview the form that is on screen, not whichever one was edited last."""
+        for entry, var, on_change in self._preview_fields:
+            try:
+                visible = entry.winfo_viewable()
+            except tk.TclError:
+                continue
+            if visible:
+                on_change(var.get())
+                return
 
     def _update_image_preview(self, path: str) -> None:
         def load(source: str):
@@ -160,6 +209,8 @@ class PanelsMixin:
         ttk.Label(row, text=label).pack(side=tk.LEFT)
         entry = ttk.Entry(row, textvariable=var)
         entry.pack(side=tk.LEFT, fill=tk.X, expand=True, padx=8)
+        if on_change is not None:
+            self._preview_fields.append((entry, var, on_change))
         ttk.Button(
             row, text="Browse", command=lambda: self._pick_file(var, filetypes)
         ).pack(side=tk.LEFT)
@@ -203,6 +254,8 @@ class PanelsMixin:
             defaultextension=def_ext, filetypes=filetypes or [("All Files", "*.*")]
         )
         if path:
+            # The dialog already asked about replacing an existing file.
+            self._confirmed_outputs.add(path)
             var.set(path)
 
     def _handle_drop(self, event, var: tk.StringVar) -> None:

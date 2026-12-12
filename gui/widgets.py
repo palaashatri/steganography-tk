@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import tkinter as tk
 from dataclasses import dataclass
 from pathlib import Path
+from queue import Empty, Queue
 from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Optional, Sequence
 
@@ -366,8 +368,30 @@ class ResultPanel(ttk.Labelframe):
         if self.data is None:
             return
         path = filedialog.asksaveasfilename(initialfile=self.filename or "decoded.bin")
-        if path:
+        if not path:
+            return
+        data = self.data
+        self.save_button.state(["disabled"])
+        outcome: Queue = Queue()
+
+        def write() -> None:
             try:
-                Path(path).write_bytes(self.data)
+                Path(path).write_bytes(data)
+                outcome.put(None)
             except OSError as exc:
-                messagebox.showerror("Error", str(exc))
+                outcome.put(exc)
+
+        def poll() -> None:
+            try:
+                error = outcome.get_nowait()
+            except Empty:
+                self.after(40, poll)
+                return
+            if self.data is data:
+                self.save_button.state(["!disabled"])
+            if error is not None:
+                messagebox.showerror("Error", str(error))
+
+        # A large payload or a slow disk must not freeze the window.
+        threading.Thread(target=write, daemon=True).start()
+        self.after(40, poll)

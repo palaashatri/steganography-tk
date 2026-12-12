@@ -25,7 +25,7 @@ from stego import (
     estimate_stego_payload_size,
     image_capacity_bytes,
 )
-from stego.core import MAX_DECOMPRESSED_PAYLOAD_BYTES
+from stego.core import MAX_DECOMPRESSED_PAYLOAD_BYTES, build_metadata
 from stego.detect import lsb_pair_chi_square
 from stego.secure import OVERHEAD_BYTES as SECURE_OVERHEAD_BYTES
 
@@ -217,14 +217,19 @@ def estimate_image_capacity_message(request: ImageCapacityRequest) -> str:
         if payload_path is not None and not request.compress:
             payload_size = payload_path.stat().st_size
             encrypted = bool(request.password)
-            required_bytes = (
+            base_bytes = (
                 12
                 + (DEFAULT_SALT_LEN + DEFAULT_NONCE_LEN if encrypted else 0)
                 + payload_size
-                + metadata_overhead
                 + (16 if encrypted else 0)
             )
             available_bytes = image_capacity_bytes(cover_image)
+            # The encoder stores the file name too, unless that would not fit.
+            named = build_metadata(request.comment, request.expires, payload_path.name)
+            named_overhead = len(apply_metadata(b"", named)[0])
+            if base_bytes + named_overhead <= available_bytes:
+                metadata_overhead = named_overhead
+            required_bytes = base_bytes + metadata_overhead
             estimate = ImageCapacityEstimate(
                 available_bytes=available_bytes,
                 required_bytes=required_bytes,

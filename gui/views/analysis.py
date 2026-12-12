@@ -167,7 +167,15 @@ class AnalysisMixin:
     ) -> None:
         """Run an analysis off the UI thread and show its one-line result."""
 
+        # One token per result field: a slow older run must not overwrite, or
+        # clear, the result of a newer request for the same field.
+        key = str(result_var)
+        token = self._analysis_tokens.get(key, 0) + 1
+        self._analysis_tokens[key] = token
+
         def done(result, error) -> None:
+            if token != self._analysis_tokens.get(key):
+                return
             if error is not None:
                 result_var.set("")
                 messagebox.showerror("Error", str(error))

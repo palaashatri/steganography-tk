@@ -39,6 +39,7 @@ from stego import (
     create_windows_file_association,
     ensure_output_differs_from_input,
     ensure_output_differs_from_payloads,
+    paths_refer_to_same_file,
 )
 from stego.core import safe_filename
 from stego.image import (
@@ -127,6 +128,18 @@ def encode_image(args: argparse.Namespace) -> None:
     logging.info("Wrote stego image to %s (method %s)", args.out, method)
 
 
+def _check_metadata_out(args: argparse.Namespace, carrier: str) -> None:
+    """Refuse a metadata file that would replace the carrier or the payload output."""
+    destination = getattr(args, "metadata_out", None)
+    if not destination:
+        return
+    if paths_refer_to_same_file(carrier, destination):
+        raise ValueError("Metadata output must differ from the carrier file")
+    out = getattr(args, "out", None)
+    if out and paths_refer_to_same_file(out, destination):
+        raise ValueError("Metadata output must differ from the decoded output")
+
+
 def _write_metadata(args: argparse.Namespace, metadata: dict | None) -> None:
     """Write the stored comment and file name for callers that ask for them."""
     destination = getattr(args, "metadata_out", None)
@@ -143,6 +156,7 @@ def decode_image(args: argparse.Namespace) -> None:
     """Decode data from image using LSB steganography."""
     if args.out:
         ensure_output_differs_from_input(args.image, args.out, "Image")
+    _check_metadata_out(args, args.image)
     image = load_image(args.image)
     plaintext, metadata = decode_from_image(
         image, method=args.method, password=args.password, prng_key=args.prng_key
@@ -181,6 +195,7 @@ def encode_audio(args: argparse.Namespace) -> None:
 
 def decode_audio(args: argparse.Namespace) -> None:
     """Decode data from audio file."""
+    _check_metadata_out(args, args.audio)
     metadata: dict = {}
     extract_data_from_audio(
         args.audio, args.out, password=args.password, metadata_sink=metadata
@@ -207,6 +222,7 @@ def encode_video(args: argparse.Namespace) -> None:
 
 def decode_video(args: argparse.Namespace) -> None:
     """Decode data from video file."""
+    _check_metadata_out(args, args.video)
     metadata: dict = {}
     extract_data_from_video(
         args.video, args.out, password=args.password, metadata_sink=metadata
@@ -231,6 +247,7 @@ def encode_pdf(args: argparse.Namespace) -> None:
 
 def decode_pdf(args: argparse.Namespace) -> None:
     """Decode data from PDF file."""
+    _check_metadata_out(args, args.pdf)
     metadata: dict = {}
     extract_data_from_pdf(
         args.pdf, args.out, password=args.password, metadata_sink=metadata
@@ -261,6 +278,7 @@ def encode_video_frame(args: argparse.Namespace) -> None:
 def decode_video_frame(args: argparse.Namespace) -> None:
     """Decode data from video frame."""
     ensure_output_differs_from_input(args.video, args.out, "Video")
+    _check_metadata_out(args, args.video)
     metadata: dict = {}
     plaintext = extract_data_from_video_frame(
         args.video,

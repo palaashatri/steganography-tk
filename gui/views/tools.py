@@ -102,14 +102,27 @@ class ToolsMixin:
             anchor=tk.W, padx=10, pady=(0, 8)
         )
 
+        cap_request = [0]
+
         def update_cap(*_):
-            if img_var.get():
-                cap = CapacityCalculator.image_lsb_capacity(img_var.get())
-                cap_var.set(
-                    f"RGB LSB capacity: {CapacityCalculator.format_bytes(cap)}"
-                )
-            else:
+            cap_request[0] += 1
+            token = cap_request[0]
+            path = img_var.get()
+            if not path:
                 cap_var.set("RGB LSB capacity: ")
+                return
+            cap_var.set("RGB LSB capacity: calculating…")
+
+            def done(cap, error) -> None:
+                if token != cap_request[0]:
+                    return  # the selection changed while this was running
+                cap_var.set(
+                    "RGB LSB capacity: unavailable"
+                    if error is not None
+                    else f"RGB LSB capacity: {CapacityCalculator.format_bytes(cap)}"
+                )
+
+            self._background(lambda: CapacityCalculator.image_lsb_capacity(path), done)
 
         img_var.trace_add("write", update_cap)
 
@@ -433,11 +446,9 @@ class ToolsMixin:
         )
         meta_text = tk.StringVar(master=self.root, value="")
 
-        def view_meta():
-            path = meta_file.get()
-            if not path:
-                messagebox.showerror("Error", "Select a file.")
-                return
+        meta_request = [0]
+
+        def collect_meta(path: str) -> str:
             info = []
             try:
                 size = Path(path).stat().st_size
@@ -447,12 +458,12 @@ class ToolsMixin:
             ext = Path(path).suffix.lower()
             try:
                 if ext in (".png", ".jpg", ".jpeg", ".gif"):
-                    img = Image.open(path)
-                    info.append(f"Image: {img.size[0]}x{img.size[1]}")
-                    if ext == ".gif":
-                        info.append(
-                            f"Frames: {sum(1 for _ in ImageSequence.Iterator(img))}"
-                        )
+                    with Image.open(path) as img:
+                        info.append(f"Image: {img.size[0]}x{img.size[1]}")
+                        if ext == ".gif":
+                            info.append(
+                                f"Frames: {sum(1 for _ in ImageSequence.Iterator(img))}"
+                            )
                 elif ext == ".mp3":
                     tags = ID3(path)
                     info.append(f"MP3 tags: {len(tags.keys())}")
@@ -464,7 +475,24 @@ class ToolsMixin:
                     info.append(f"Pages: {len(reader.pages)}")
             except Exception as exc:
                 info.append(f"Metadata error: {exc}")
-            meta_text.set(" | ".join(info))
+            return " | ".join(info)
+
+        def view_meta():
+            path = meta_file.get()
+            if not path:
+                messagebox.showerror("Error", "Select a file.")
+                return
+            meta_request[0] += 1
+            token = meta_request[0]
+            meta_text.set("Reading…")
+
+            def done(value, error) -> None:
+                if token != meta_request[0]:
+                    return
+                meta_text.set(f"Metadata error: {error}" if error else value)
+
+            # A long GIF or large PDF must not freeze the window.
+            self._background(lambda: collect_meta(path), done)
 
         ttk.Button(meta_box, text="View Metadata", command=view_meta).pack(
             anchor=tk.W, padx=10, pady=(0, 8)
@@ -481,6 +509,8 @@ class ToolsMixin:
             hash_box, "File", hash_file, filetypes=[("All Files", "*.*")]
         )
 
+        hash_request = [0]
+
         def calc_hash():
             path = hash_file.get()
             if not path:
@@ -494,7 +524,12 @@ class ToolsMixin:
                         digest.update(chunk)
                 return digest.hexdigest()
 
+            hash_request[0] += 1
+            token = hash_request[0]
+
             def done(value, error) -> None:
+                if token != hash_request[0]:
+                    return  # a newer hash was requested; keep its result
                 if error is not None:
                     hash_result.set("")
                     messagebox.showerror("Error", str(error))
@@ -588,14 +623,26 @@ class ToolsMixin:
             if not gallery_out.get():
                 messagebox.showerror("Error", "Select an output zip.")
                 return
-            with zipfile.ZipFile(
-                gallery_out.get(), "w", compression=zipfile.ZIP_DEFLATED
-            ) as zf:
-                for p in gallery_files:
-                    zf.write(p, arcname=Path(p).name)
-            messagebox.showinfo(
-                "Success", "Gallery zip created. Embed it as a payload file."
-            )
+            target = gallery_out.get()
+            files = list(gallery_files)
+
+            def build() -> None:
+                with zipfile.ZipFile(
+                    target, "w", compression=zipfile.ZIP_DEFLATED
+                ) as zf:
+                    for p in files:
+                        zf.write(p, arcname=Path(p).name)
+
+            def done(_value, error) -> None:
+                if error is not None:
+                    messagebox.showerror("Error", f"Could not create the ZIP: {error}")
+                else:
+                    messagebox.showinfo(
+                        "Success", "Gallery zip created. Embed it as a payload file."
+                    )
+
+            # Compressing many large images must not freeze the window.
+            self._background(build, done)
 
         ttk.Button(
             gallery_box, text="Create Gallery ZIP", command=build_gallery
