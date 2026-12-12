@@ -15,6 +15,7 @@ from stego.core import (
     FLAG_ENCRYPTED,
     FLAG_LSB_MATCH,
     FLAG_PRNG,
+    LEGACY_PBKDF2_ITERATIONS,
     LEGACY_VERSION,
     MAGIC,
     STREAMING_PRNG_VERSION,
@@ -130,8 +131,8 @@ def test_each_image_method_rejects_one_byte_over_capacity(method, password):
         embed_stego_data_in_image(image, stego_data, method, key)
 
 
-def test_legacy_prng_embedding_normalizes_rgba_input_to_rgb():
-    image = Image.new("RGBA", (32, 32), (100, 120, 140, 255))
+def test_legacy_prng_embedding_keeps_the_alpha_channel():
+    image = Image.new("RGBA", (32, 32), (100, 120, 140, 7))
     payload = b"rgba legacy PRNG round trip"
     stego_data, _, _, _ = build_stego_payload(
         payload,
@@ -146,7 +147,8 @@ def test_legacy_prng_embedding_normalizes_rgba_input_to_rgb():
     encoded = embed_stego_data_in_image(image, stego_data, "lsb-prng", "rgba-key")
     extracted = extract_stego_data_from_image(encoded, "lsb-prng", "rgba-key")
 
-    assert encoded.mode == "RGB"
+    assert encoded.mode == "RGBA"
+    assert encoded.getchannel("A").getextrema() == (7, 7)
     assert parse_stego_payload(extracted, password=None)[1] == payload
 
 
@@ -365,14 +367,16 @@ def test_image_extraction_reads_only_the_envelope_bits():
                 self.channels_read += 3
                 yield pixel
 
-        def getpixel(self, location):
-            self.channels_read += 3
-            return carrier.getpixel(location)
+        def crop(self, box):
+            region = carrier.crop(box)
+            self.channels_read += region.width * region.height * 3
+            return region
 
     counting_image = CountingImage()
 
     assert extract_stego_data_from_image(counting_image, "lsb", None) == envelope
-    assert counting_image.channels_read <= len(envelope) * 8 + 2
+    # Whole rows are converted, for the header and again for the payload.
+    assert counting_image.channels_read <= len(envelope) * 8 + 3 * carrier.width * 3
     assert counting_image.channels_read < carrier.width * carrier.height * 3
 
 
@@ -442,7 +446,7 @@ def test_version_three_prng_round_trip_uses_only_a_partial_permutation(
         extracted, "version-three-password"
     )
 
-    assert header.version == STREAMING_PRNG_VERSION
+    assert header.layout == STREAMING_PRNG_VERSION
     assert header.flags == flags | FLAG_ENCRYPTED
     assert extracted_payload == payload
     with pytest.raises(ValueError, match="Password is incorrect"):
@@ -506,7 +510,7 @@ def test_legacy_v1_prng_images_remain_decodable(method, password):
     )
     if password:
         legacy_aad = MAGIC + bytes([LEGACY_VERSION, flags]) + salt + nonce
-        serialized_payload = AESGCM(derive_key(password, salt)).encrypt(
+        serialized_payload = AESGCM(derive_key(password, salt, LEGACY_PBKDF2_ITERATIONS)).encrypt(
             nonce, payload, legacy_aad
         )
     else:

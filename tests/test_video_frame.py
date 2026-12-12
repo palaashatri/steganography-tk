@@ -152,7 +152,7 @@ def test_video_frame_prng_v3_round_trip_and_wrong_password(temp_dir, method, fla
     finally:
         reader.close()
     header = extract_image_header(frame, method, key)
-    assert header.version == STREAMING_PRNG_VERSION
+    assert header.layout == STREAMING_PRNG_VERSION
     assert header.flags & (FLAG_PRNG | FLAG_LSB_MATCH) == flags
     assert (
         extract_data_from_video_frame(

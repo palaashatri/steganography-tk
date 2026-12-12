@@ -98,7 +98,7 @@ def test_required_tk_gate_is_enabled_in_ci_and_docker() -> None:
     assert 'pytest.skip(f"Tk display unavailable:' in gui_tests
 
 
-def test_only_published_releases_build_and_upload_windows_and_macos_packages() -> None:
+def test_only_published_releases_build_and_upload_platform_packages() -> None:
     """Only published releases may package and upload platform downloads."""
     ci = (WORKFLOWS / "ci-cd.yml").read_text(encoding="utf-8")
     jobs = _job_blocks(ci)
@@ -121,8 +121,8 @@ def test_only_published_releases_build_and_upload_windows_and_macos_packages() -
         "\njobs:", maxsplit=1
     )[0]
     assert "types: [published]" in release_event
-    assert len(upload_jobs) == 2
-    assert {"windows-release", "macos-release"} <= upload_jobs.keys()
+    assert len(upload_jobs) == 3
+    assert {"windows-release", "macos-release", "linux-release"} <= upload_jobs.keys()
     assert package_jobs.keys() == upload_jobs.keys()
 
     for block in upload_jobs.values():
@@ -153,6 +153,14 @@ def test_only_published_releases_build_and_upload_windows_and_macos_packages() -
         "ditto -c -k --sequesterRsrc --keepParent "
         "dist/steganography-macos dist/steganography-macos.zip"
     ) in macos
+    linux = upload_jobs["linux-release"]
+    assert "pyinstaller" in linux.lower()
+    assert "dist/stego-cli" in linux and "dist/stego-gui" in linux
+    assert "dist/steganography-linux.tar.gz" in linux
+    assert "--hidden-import PIL._tkinter_finder" in linux
+    assert "--windowed" not in linux
+    for block in (windows, macos):
+        assert "--hidden-import PIL._tkinter_finder" in block
     assert "actions/upload-release-asset@" not in ci
 
 
@@ -182,3 +190,13 @@ def test_frozen_downloads_are_smoke_tested_after_packaging_before_upload() -> No
     assert "--help" in macos[macos_smoke:macos_upload]
     assert "stego-gui.app/Contents/MacOS/stego-gui" in macos[macos_smoke:macos_upload]
     assert "--self-check" in macos[macos_smoke:macos_upload]
+
+    linux = jobs["linux-release"]
+    linux_package = linux.index("Package Linux download")
+    linux_smoke = linux.index("Smoke test Linux download")
+    linux_upload = linux.index("Attach Linux archive to release")
+    assert linux_package < linux_smoke < linux_upload
+    smoke = linux[linux_smoke:linux_upload]
+    assert "tar -xzf" in smoke
+    assert "stego-cli" in smoke and "--help" in smoke
+    assert "xvfb-run" in smoke and "--self-check" in smoke
