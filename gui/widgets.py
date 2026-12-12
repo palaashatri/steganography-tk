@@ -393,5 +393,6 @@ class ResultPanel(ttk.Labelframe):
                 messagebox.showerror("Error", str(error))
 
         # A large payload or a slow disk must not freeze the window.
-        threading.Thread(target=write, daemon=True).start()
+        # Not a daemon: closing the window must not leave a half-written file.
+        threading.Thread(target=write).start()
         self.after(40, poll)

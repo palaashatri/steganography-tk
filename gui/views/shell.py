@@ -535,6 +535,21 @@ class ShellMixin:
             self._job.wait(3)
         # Tk will never poll the job's result again, so remove what it left.
         self._discard_leftovers()
+        if self._cleanup_paths:
+            # The job did not stop in time; try again as the process exits.
+            import atexit
+            import shutil
+
+            leftovers = list(self._cleanup_paths)
+
+            def retry() -> None:
+                for path in leftovers:
+                    if path.is_dir():
+                        shutil.rmtree(path, ignore_errors=True)
+                    else:
+                        path.unlink(missing_ok=True)
+
+            atexit.register(retry)
         self._save_preferences()
         self.root.destroy()
 

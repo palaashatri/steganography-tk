@@ -1677,7 +1677,7 @@ def test_window_fits_a_small_screen():
     assert clamp_geometry("1400x920+100+100", 1366, 768) == "1366x708+0+60"
 
 
-def test_cancel_stops_a_running_job():
+def test_cancel_stops_a_running_job(tmp_path):
     import threading
     import time
 
@@ -1686,7 +1686,11 @@ def test_cancel_stops_a_running_job():
     job = Job()
     # The child says it is running before Cancel is requested, so this really
     # exercises stopping a live process rather than the pre-start guard.
-    code = "import sys, time; print('up', flush=True); time.sleep(30)"
+    ready = tmp_path / "ready"
+    code = (
+        "import pathlib, sys, time; "
+        f"pathlib.Path({str(ready)!r}).write_text('up'); time.sleep(30)"
+    )
     seen = {}
 
     def cancel_when_running() -> None:
@@ -1694,7 +1698,8 @@ def test_cancel_stops_a_running_job():
         while job._process is None and time.monotonic() < deadline:
             time.sleep(0.01)
         seen["pid"] = job._process.pid if job._process else None
-        time.sleep(1.0)  # let the interpreter reach its print
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.01)  # wait for the child's explicit readiness signal
         job.cancel()
 
     worker = threading.Thread(target=cancel_when_running)

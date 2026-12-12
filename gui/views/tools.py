@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sys
+import tempfile
 import tkinter as tk
 import zipfile
 from pathlib import Path
@@ -448,6 +449,13 @@ class ToolsMixin:
 
         meta_request = [0]
 
+        def forget_meta(*_args) -> None:
+            # A different file invalidates any lookup still running.
+            meta_request[0] += 1
+            meta_text.set("")
+
+        meta_file.trace_add("write", forget_meta)
+
         def collect_meta(path: str) -> str:
             info = []
             try:
@@ -616,6 +624,8 @@ class ToolsMixin:
             filetypes=[("ZIP", "*.zip")],
         )
 
+        gallery_busy = [False]
+
         def build_gallery():
             if not gallery_files:
                 messagebox.showerror("Error", "Add at least one image.")
@@ -623,17 +633,34 @@ class ToolsMixin:
             if not gallery_out.get():
                 messagebox.showerror("Error", "Select an output zip.")
                 return
+            if gallery_busy[0]:
+                return
             target = gallery_out.get()
             files = list(gallery_files)
+            gallery_busy[0] = True
+            gallery_button.state(["disabled"])
 
             def build() -> None:
-                with zipfile.ZipFile(
-                    target, "w", compression=zipfile.ZIP_DEFLATED
-                ) as zf:
-                    for p in files:
-                        zf.write(p, arcname=Path(p).name)
+                # Write beside the target and move it into place only once the
+                # archive is complete, so an interrupted build never leaves a
+                # truncated ZIP at the destination.
+                fd, partial = tempfile.mkstemp(
+                    prefix=".stego-zip-", dir=Path(target).parent
+                )
+                os.close(fd)
+                try:
+                    with zipfile.ZipFile(
+                        partial, "w", compression=zipfile.ZIP_DEFLATED
+                    ) as zf:
+                        for p in files:
+                            zf.write(p, arcname=Path(p).name)
+                    os.replace(partial, target)
+                finally:
+                    Path(partial).unlink(missing_ok=True)
 
             def done(_value, error) -> None:
+                gallery_busy[0] = False
+                gallery_button.state(["!disabled"])
                 if error is not None:
                     messagebox.showerror("Error", f"Could not create the ZIP: {error}")
                 else:
@@ -644,9 +671,10 @@ class ToolsMixin:
             # Compressing many large images must not freeze the window.
             self._background(build, done)
 
-        ttk.Button(
+        gallery_button = ttk.Button(
             gallery_box, text="Create Gallery ZIP", command=build_gallery
-        ).pack(anchor=tk.W, padx=10, pady=(0, 10))
+        )
+        gallery_button.pack(anchor=tk.W, padx=10, pady=(0, 10))
 
     def _vault_path(self) -> Path:
         return Path.home() / ".steg_keys.json"

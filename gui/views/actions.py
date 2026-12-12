@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import secrets
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
@@ -43,10 +42,18 @@ from gui.widgets import (
 DEFER_CLEANUP = object()
 
 
+# Options whose value is a file the command reads.
+INPUT_OPTIONS = frozenset(
+    {"--image", "--audio", "--video", "--pdf", "--in-file", "--stego"}
+)
+
+
 def _alias_of_input(command: list[str], skip: int, destination: Path) -> str | None:
-    """An existing file named in ``command`` that ``destination`` would replace."""
+    """An input file named in ``command`` that ``destination`` would replace."""
     for index, argument in enumerate(command):
-        if index in (skip, skip + 1) or not argument or argument.startswith("-"):
+        if index in (skip, skip + 1) or not argument:
+            continue
+        if index == 0 or command[index - 1] not in INPUT_OPTIONS:
             continue
         try:
             if Path(argument).is_file() and paths_refer_to_same_file(
@@ -127,6 +134,7 @@ class ActionsMixin:
         # place on success, so cancelling can only ever delete our own file.
         destination = Path(output) if output else None
         staged: Path | None = None
+        stage_dir: Path | None = None
         if destination is not None and "--out" in command:
             slot = command.index("--out") + 1
             if slot < len(command) and command[slot] == output:
@@ -140,18 +148,30 @@ class ActionsMixin:
                     if cleanup:
                         cleanup()
                     return
-                staged = destination.with_name(
-                    f".{destination.stem[:80]}.{secrets.token_hex(4)}"
-                    f"{destination.suffix}"
-                )
+                # A directory only this job created, so nothing that already
+                # exists (or appears later) can be mistaken for our output.
+                try:
+                    stage_dir = Path(
+                        tempfile.mkdtemp(prefix=".stego-", dir=destination.parent)
+                    )
+                except OSError as exc:
+                    messagebox.showerror(
+                        "Error", f"Cannot write next to {destination}: {exc}"
+                    )
+                    if cleanup:
+                        cleanup()
+                    return
+                staged = stage_dir / destination.name
                 command = [*command[:slot], str(staged), *command[slot + 1 :]]
         job = self._start_job(action)
         if job is None:
+            if stage_dir is not None:
+                shutil.rmtree(stage_dir, ignore_errors=True)
             if cleanup:
                 cleanup()
             return
-        if staged is not None:
-            self._track(staged)
+        if stage_dir is not None:
+            self._track(stage_dir)
 
         def done(result: Any, error: Exception | None) -> None:
             self._finish_job()
@@ -189,8 +209,8 @@ class ActionsMixin:
                     if on_success:
                         deferred = on_success(stdout) is DEFER_CLEANUP
             finally:
-                if staged is not None:
-                    self._discard(staged)
+                if stage_dir is not None:
+                    self._discard(stage_dir)
                 if cleanup and not deferred:
                     cleanup()
 
@@ -198,7 +218,11 @@ class ActionsMixin:
 
     def _confirm_replace(self, path: str) -> bool:
         """Ask before overwriting a file the user typed rather than chose in Save As."""
-        if path in self._confirmed_outputs or not Path(path).exists():
+        if path in self._confirmed_outputs:
+            # Save As (which already asked) vouches for this one extraction only.
+            self._confirmed_outputs.discard(path)
+            return True
+        if not Path(path).exists():
             return True
         return messagebox.askyesno(
             "Replace file?", f"{path} already exists. Replace it?"
@@ -223,6 +247,8 @@ class ActionsMixin:
         if save_to_file and not self._confirm_replace(output):
             return
         panel.clear()
+        self._reveal_generation += 1
+        request = self._reveal_generation
         scratch = self._track(Path(tempfile.mkdtemp(prefix="stego-reveal-")))
         target = output if save_to_file else str(scratch / "payload")
         details_path = scratch / "metadata.json"
@@ -242,7 +268,7 @@ class ActionsMixin:
                 self._discard(scratch)
                 if error is not None:
                     messagebox.showerror("Error", f"Could not read the result: {error}")
-                else:
+                elif request == self._reveal_generation:
                     panel.show(data, name, details.get("comment", ""))
 
             # A large payload must not freeze the window while it is read.

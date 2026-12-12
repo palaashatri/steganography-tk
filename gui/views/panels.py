@@ -81,7 +81,11 @@ class PanelsMixin:
                 label.configure(image="")
                 setattr(self, f"_preview_{kind}_ref", None)
             return
+        # Drop the previous picture so a stale one is never shown for the new file.
         label.configure(text="Loading preview…")
+        if kind in ("image", "video"):
+            label.configure(image="")
+            setattr(self, f"_preview_{kind}_ref", None)
         self._preview_timers[kind] = self.root.after(
             PREVIEW_DEBOUNCE_MS,
             lambda: self._start_preview(kind, label, path, load, generation),

@@ -75,6 +75,7 @@ class SteganographyGUI(
         self._preview_fields: list[tuple] = []
         self._analysis_tokens: dict[str, int] = {}
         self._confirmed_outputs: set[str] = set()
+        self._reveal_generation = 0
         self._preview_kind: str | None = "image"
         self._background_generation: dict[str, int] = {}
         self.preferences = self._load_preferences()
