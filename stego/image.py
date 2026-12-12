@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ import imageio_ffmpeg
 import numpy as np
 
 from .core import (
+    MAX_DECOMPRESSED_PAYLOAD_BYTES,
     FLAG_LSB_MATCH,
     FLAG_PRNG,
     STREAMING_PRNG_VERSION,
@@ -356,7 +358,13 @@ def encode_into_image(
         raise ValueError(f"Unknown method: {method}")
     if method == SECURE_METHOD:
         metadata = build_metadata(comment, expires, filename)
-        if filename and (
+        if filename and compress and (
+            4 + len(json.dumps(metadata).encode("utf-8")) + len(payload)
+            > MAX_DECOMPRESSED_PAYLOAD_BYTES
+        ):
+            # Same rule as build_stego_payload: the name never lowers the bound.
+            metadata = build_metadata(comment, expires)
+        elif filename and (
             estimate_stego_payload_size(
                 payload, encrypted=False, compress=compress, metadata=metadata
             )

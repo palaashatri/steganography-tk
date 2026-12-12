@@ -227,7 +227,15 @@ def estimate_image_capacity_message(request: ImageCapacityRequest) -> str:
             # The encoder stores the file name too, unless that would not fit.
             named = build_metadata(request.comment, request.expires, payload_path.name)
             named_overhead = len(apply_metadata(b"", named)[0])
-            if base_bytes + named_overhead <= available_bytes:
+            # lsb-secure has a different fixed overhead than the sequential
+            # envelope, so compare against the layout that will be written.
+            layout_saving = (
+                12 + (DEFAULT_SALT_LEN + DEFAULT_NONCE_LEN + 16 if encrypted else 0)
+                - SECURE_OVERHEAD_BYTES
+                if request.secure
+                else 0
+            )
+            if base_bytes + named_overhead - layout_saving <= available_bytes:
                 metadata_overhead = named_overhead
             required_bytes = base_bytes + metadata_overhead
             estimate = ImageCapacityEstimate(

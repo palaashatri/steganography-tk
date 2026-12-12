@@ -266,3 +266,62 @@ def test_file_name_is_dropped_when_it_would_exceed_the_decompression_limit(
     _flags, plaintext, metadata = core.parse_stego_payload(stego, None)
     assert plaintext == payload
     assert not metadata or "filename" not in metadata
+
+
+def test_alias_check_looks_only_at_input_path_options(tmp_path, monkeypatch):
+    from gui.views.actions import _alias_of_input
+
+    existing = tmp_path / "result.png"
+    existing.write_bytes(b"x")
+    monkeypatch.chdir(tmp_path)
+    # A message that happens to spell the output name is not an input file.
+    literal = ["stego", "encode", "--message", "result.png", "--out", "result.png"]
+    assert _alias_of_input(literal, 4, existing) is None
+    # A real carrier or payload that would be replaced still is.
+    carrier = ["stego", "encode", "--image", "result.png", "--out", "result.png"]
+    assert _alias_of_input(carrier, 4, existing) == "result.png"
+
+
+def test_save_as_confirmation_covers_one_extraction(tmp_path, monkeypatch):
+    from gui.views import actions
+
+    target = tmp_path / "out.bin"
+    target.write_bytes(b"old")
+    asked = []
+    monkeypatch.setattr(
+        actions.messagebox, "askyesno", lambda *a, **k: asked.append(a) or True
+    )
+
+    class Stub:
+        _confirmed_outputs = {str(target)}
+
+    assert actions.ActionsMixin._confirm_replace(Stub(), str(target)) is True
+    assert not asked
+    # The second extraction to the same path has to ask again.
+    assert actions.ActionsMixin._confirm_replace(Stub(), str(target)) is True
+    assert len(asked) == 1
+
+
+def test_secure_encode_drops_file_name_before_the_decompression_bound(monkeypatch):
+    from PIL import Image
+
+    from stego import image as image_module
+
+    seen = {}
+
+    def fake_embed(rgb, payload, password, **kwargs):
+        seen["metadata"] = kwargs.get("metadata")
+        return rgb
+
+    monkeypatch.setattr(image_module.secure, "embed", fake_embed)
+    monkeypatch.setattr(image_module, "MAX_DECOMPRESSED_PAYLOAD_BYTES", 100)
+    cover = Image.new("RGB", (64, 64))
+    image_module.encode_into_image(
+        cover,
+        b"a" * 95,
+        method="lsb-secure",
+        password="pw",
+        compress=True,
+        filename="report.txt",
+    )
+    assert not seen["metadata"] or "filename" not in seen["metadata"]
