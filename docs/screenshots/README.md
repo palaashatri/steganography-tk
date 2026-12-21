@@ -1,13 +1,9 @@
 # GUI Screenshots
 
-Captured on macOS (dark appearance by default; Settings → Appearance offers System, Dark and Light) with `python scripts/capture_screenshots.py`.
+Captured on Windows 11 (light appearance; the window follows the system appearance) from the desktop app running at 1280x840.
 The window uses the brand palette from [`assets/brand`](../../assets/brand): a violet gradient banner with the
-logo and a gold rule, violet/gold themed controls, and a standard macOS menu bar
-(app, File, Edit, View, Window, Help).
-
-## Menu bar
-
-![macOS menu bar](menu-bar.png)
+logo and a gold rule, violet/gold themed controls, and a standard Windows menu bar
+(File, Edit, View, Help).
 
 ## Tabs
 
@@ -28,9 +24,3 @@ logo and a gold rule, violet/gold themed controls, and a standard macOS menu bar
 
 ### History
 ![History](history.png)
-
-## Light appearance
-
-![Hide Data (light)](hide-data-light.png)
-
-![Reveal Data (light)](reveal-data-light.png)
